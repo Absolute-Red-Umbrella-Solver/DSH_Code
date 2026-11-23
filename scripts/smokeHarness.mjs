@@ -1,0 +1,253 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ChatConversation } from '../src/extension/chat/ChatConversation.ts';
+import { HarnessConversationRunner } from '../src/extension/harness/HarnessConversationRunner.ts';
+import { readHarnessWorkerEnvironment, storeHarnessApiKey } from '../src/extension/harness/harnessCredentials.ts';
+import { readHarnessLaunch } from '../src/extension/harness/readHarnessLaunch.ts';
+
+const MOCK_KEY = 'dsh-code-loopback-fixture';
+const MOCK_SAVED_KEY = `dsh-code-paste-fixture-${'78_ab-CD'.repeat(8)}-end`;
+const MOCK_REPLACEMENT_KEY = `dsh-code-replacement-fixture-${'aB7_-42'.repeat(9)}-end`;
+const MOCK_REPLY = 'DSH_CODE_SDK_SMOKE_OK';
+const FLASH = 'deepseek-flash';
+const PRO = 'deepseek-v4-pro';
+const FIRST_PROMPT = '/help';
+const NEXT_PROMPT = 'DSH Code SDK smoke follow-up';
+const SWITCH_PROMPT = 'DSH Code SDK smoke model switch';
+const AUTH_FAILURE_PROMPT = 'DSH Code SDK smoke authentication error';
+const SAVED_KEY_PROMPT = 'DSH Code SDK smoke saved key';
+const REPLACED_KEY_PROMPT = 'DSH Code SDK smoke replaced key';
+const INPUT_TOKENS = 3 + 11 + 2;
+
+/** 生成 DeepSeek Messages 适配器可以解析的完整 SSE 回复，包含缓存分项。 */
+function modelReply(model) {
+  const events = [
+    {
+      type: 'message_start',
+      message: {
+        id: 'dsh-code-smoke-message',
+        type: 'message',
+        role: 'assistant',
+        model,
+        content: [],
+        usage: { input_tokens: 3, cache_read_input_tokens: 11, cache_creation_input_tokens: 2, output_tokens: 0 },
+      },
+    },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: MOCK_REPLY } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 6 } },
+    { type: 'message_stop' },
+  ];
+  return events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+}
+
+function matchMessageText(body, role, matches) {
+  return body.messages.some((message) => message.role === role
+    && (typeof message.content === 'string' ? matches(message.content)
+      : message.content.some((block) => block.type === 'text' && matches(block.text))));
+}
+
+const messageHasText = (body, role, text) => matchMessageText(body, role, (content) => content === text);
+
+/** 固定使用回环地址和临时端口，记录模拟提供商实际收到的请求。 */
+async function startModelFixture() {
+  const requests = [];
+  let activeKey = MOCK_KEY;
+  const server = createServer(async (req, res) => {
+    if (req.method !== 'POST' || req.url !== '/v1/messages') {
+      res.writeHead(404).end();
+      return;
+    }
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      requests.push(body);
+      if (req.headers['x-api-key'] !== activeKey || messageHasText(body, 'user', AUTH_FAILURE_PROMPT)) {
+        res.writeHead(401, { 'content-type': 'application/json' })
+          .end(JSON.stringify({ error: { type: 'authentication_error', message: 'Mock authentication failure' } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).end(modelReply(body.model));
+    } catch {
+      res.writeHead(400).end();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return {
+    baseURL: `http://127.0.0.1:${server.address().port}`,
+    requests,
+    rotateKey(key) { activeKey = key; },
+    async close() {
+      const closed = once(server, 'close');
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    },
+  };
+}
+
+/** 记录真实的宿主状态广播，以区别入队回执和随后返回的回复。 */
+async function submit(conversation, requestId, prompt) {
+  const states = [];
+  await conversation.submit(requestId, prompt, () => states.push(conversation.snapshot));
+  return states;
+}
+
+function assertAcknowledged(states, requestId) {
+  const acks = states.filter(({ status, submission }) => status === 'running'
+    && submission?.id === requestId && submission.accepted);
+  assert.equal(acks.length, 1, '运行中应先收到唯一的本轮入队回执。');
+}
+
+function checkReply(states, requestId) {
+  const result = states.at(-1);
+  assert.equal(result.status, 'idle', result.error);
+  assertAcknowledged(states, requestId);
+  const message = result.messages.at(-1);
+  assert.equal(message.role, 'assistant');
+  assert.equal(message.content, MOCK_REPLY);
+  assert.equal(message.demo, undefined);
+  assert.equal(result.context.source, 'reported');
+  assert.equal(result.context.usedTokens, INPUT_TOKENS);
+  assert.ok(result.context.limitTokens > INPUT_TOKENS);
+  return result.context;
+}
+
+const extensionPath = fileURLToPath(new URL('..', import.meta.url));
+// 保留仅含测试数据的独立目录，避免 Windows 递归删除时误跟随运行时的目录联接。
+const storagePath = await mkdtemp(join(extensionPath, 'dist', '_harness-smoke-'));
+const launch = await readHarnessLaunch({
+  extensionPath,
+  storagePath,
+  nodeExecutable: process.execPath,
+  cliEntry: process.env.DSH_CODE_CLI_ENTRY,
+  env: {},
+});
+const fixture = await startModelFixture();
+const savedValues = new Map();
+const secrets = {
+  get: async (name) => savedValues.get(name),
+  store: async (name, value) => { savedValues.set(name, value); },
+};
+const runner = new HarnessConversationRunner(async () => launch, async () => {
+  const env = await readHarnessWorkerEnvironment(secrets);
+  assert.equal(env.DEEPSEEK_BASE_URL, savedValues.size ? undefined : fixture.baseURL);
+  // 已保存密钥在实际扩展中只走官方端点；回环测试才将其显式指向模拟服务。
+  return { ...env, DEEPSEEK_BASE_URL: fixture.baseURL };
+});
+const conversation = new ChatConversation(runner.run, {
+  runtime: 'harness',
+  resetRuntimeSession: () => runner.resetSession(),
+});
+
+// 只改变本测试进程的模型设置，确认整个宿主链路不冒用用户凭据。
+const originalEnvironment = {
+  DEEPSEEK_BASE_URL: process.env.DEEPSEEK_BASE_URL,
+  DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY,
+};
+process.env.DEEPSEEK_BASE_URL = fixture.baseURL;
+delete process.env.DEEPSEEK_API_KEY;
+try {
+  assert.equal(conversation.snapshot.modelId, FLASH);
+  await submit(conversation, 'missing-key', FIRST_PROMPT);
+  const unauthenticated = conversation.snapshot;
+  assert.deepEqual(unauthenticated.submission, { id: 'missing-key', accepted: false });
+  assert.deepEqual(unauthenticated.messages, []);
+  assert.match(unauthenticated.error, /DEEPSEEK_API_KEY/);
+  assert.equal(fixture.requests.length, 0);
+
+  process.env.DEEPSEEK_API_KEY = MOCK_KEY;
+  const first = checkReply(await submit(conversation, 'first', FIRST_PROMPT), 'first');
+  assert.equal(fixture.requests.length, 1);
+  assert.ok(messageHasText(fixture.requests[0], 'user', FIRST_PROMPT), '斜杠开头的输入仍应作为普通消息发送。');
+
+  const reference = { path: 'example.txt', content: 'Synthetic "quoted" reference\nSecond line' };
+  let fileReads = 0;
+  conversation.addFiles([{
+    id: 'smoke-file',
+    name: reference.path,
+    path: reference.path,
+    read: async () => {
+      fileReads += 1;
+      return reference.content;
+    },
+  }]);
+  const pending = await submit(conversation, 'follow-up', NEXT_PROMPT);
+  assert.equal(pending.at(-1).status, 'awaitingPermission');
+  assert.equal(fileReads, 0);
+  assert.equal(fixture.requests.length, 1);
+  const authorized = [];
+  await conversation.decidePermission(pending.at(-1).authorization.id, true,
+    () => authorized.push(conversation.snapshot));
+  assert.deepEqual(checkReply(authorized, 'follow-up'), first);
+  assert.equal(fileReads, 1);
+  assert.equal(fixture.requests.length, 2);
+  assert.ok(messageHasText(fixture.requests[1], 'user', FIRST_PROMPT));
+  assert.ok(messageHasText(fixture.requests[1], 'assistant', MOCK_REPLY));
+  assert.ok(matchMessageText(fixture.requests[1], 'user',
+    (text) => text.startsWith(NEXT_PROMPT) && text.endsWith(JSON.stringify([reference]))));
+
+  conversation.removeFile('smoke-file');
+  conversation.setModel(PRO);
+  assert.equal(conversation.snapshot.context.source, 'unavailable');
+  const switched = checkReply(await submit(conversation, 'switched', SWITCH_PROMPT), 'switched');
+  assert.equal(fixture.requests.length, 3);
+  assert.ok(!messageHasText(fixture.requests[2], 'user', FIRST_PROMPT));
+  assert.ok(messageHasText(fixture.requests[2], 'user', SWITCH_PROMPT));
+
+  const failed = await submit(conversation, 'auth-error', AUTH_FAILURE_PROMPT);
+  assertAcknowledged(failed, 'auth-error');
+  assert.equal(conversation.snapshot.status, 'error');
+  assert.match(conversation.snapshot.error, /认证失败/);
+  assert.deepEqual(conversation.snapshot.context, switched, '同一上下文请求失败时保留上次上报的用量。');
+  assert.equal(conversation.snapshot.messages.at(-1).content, AUTH_FAILURE_PROMPT);
+  assert.equal(fixture.requests.length, 4);
+  assert.ok(messageHasText(fixture.requests[3], 'user', SWITCH_PROMPT));
+
+  assert.equal(await storeHarnessApiKey(secrets, ` \t${MOCK_SAVED_KEY}\r\n`), true);
+  fixture.rotateKey(MOCK_SAVED_KEY);
+  checkReply(await submit(conversation, 'saved-key', SAVED_KEY_PROMPT), 'saved-key');
+  assert.equal(fixture.requests.length, 5);
+  assert.ok(messageHasText(fixture.requests[4], 'user', SAVED_KEY_PROMPT));
+  assert.ok(!messageHasText(fixture.requests[4], 'user', SWITCH_PROMPT), '切换密钥后不应复用旧会话历史。');
+
+  assert.equal(await storeHarnessApiKey(secrets, MOCK_REPLACEMENT_KEY), true);
+  fixture.rotateKey(MOCK_REPLACEMENT_KEY);
+  const replaced = await submit(conversation, 'replaced-key', REPLACED_KEY_PROMPT);
+  assert.ok(replaced.some(({ status, context }) => status === 'running' && context.source === 'unavailable'),
+    '更换凭据后应在收到新回复之前清除旧上下文用量。');
+  checkReply(replaced, 'replaced-key');
+  assert.equal(fixture.requests.length, 6);
+  assert.ok(messageHasText(fixture.requests[5], 'user', REPLACED_KEY_PROMPT));
+  assert.ok(!messageHasText(fixture.requests[5], 'user', SAVED_KEY_PROMPT), '替换后不应发送先前密钥下的会话历史。');
+  assert.ok(conversation.snapshot.messages.some(({ content }) => content === SAVED_KEY_PROMPT), '侧栏仍应保留已显示的消息。');
+
+  assert.deepEqual(fixture.requests.map(({ model }) => model), [FLASH, FLASH, PRO, PRO, PRO, PRO]);
+  for (const body of fixture.requests) {
+    // Flash 的工具历史适配可发送空数组，但不得发送任何工具定义。
+    if (Object.hasOwn(body, 'tools')) assert.deepEqual(body.tools, []);
+    for (const key of ['dsh_session_log', 'dsh_plugin_packages']) {
+      assert.ok(!Object.hasOwn(body, key), `只读会话不应将 ${key} 传给模型。`);
+    }
+  }
+  console.log(
+    `Harness SDK 回环测试通过：${fixture.requests.length} 次模拟模型请求，输入用量 ${first.usedTokens} token，`
+      + `上下文上限 ${first.limitTokens}。`,
+  );
+} finally {
+  try {
+    await Promise.all([runner.dispose(), fixture.close()]);
+  } finally {
+    for (const [name, oldValue] of Object.entries(originalEnvironment)) {
+      if (oldValue === undefined) delete process.env[name];
+      else process.env[name] = oldValue;
+    }
+  }
+}

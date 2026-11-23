@@ -1,0 +1,134 @@
+import { useLayoutEffect, useRef } from "react";
+import { FileText, FlaskConical, KeyRound, Plug, SquarePen, Terminal, UserRound } from "lucide-react";
+import type { ChatMessage } from "../../../shared/protocol/chat.ts";
+import { ChatComposer } from "./ChatComposer.tsx";
+import { PermissionPrompt } from "./PermissionPrompt.tsx";
+import { useChat } from "./useChat.ts";
+
+/**
+ * 组织聊天面板的顶部操作、消息区和底部输入。
+ * @returns 随 VS Code 主题适配的 DSH Code 聊天视图。
+ */
+export function ChatView() {
+  const chat = useChat();
+  const isDemo = chat.runtime === "demo";
+  const RuntimeIcon = isDemo ? FlaskConical : Plug;
+  const runtimeLabel = isDemo ? "本地演示" : "Harness SDK";
+  const historyRef = useRef<HTMLDivElement>(null);
+  const followHistory = useRef(true);
+
+  useLayoutEffect(() => {
+    const history = historyRef.current;
+    if (history && followHistory.current) {
+      history.scrollTop = history.scrollHeight;
+    }
+  }, [chat.messages.length]);
+
+  /** 保留向上翻阅时的滚动位置，回到底部后继续跟随新消息。 */
+  function rememberScrollPosition(): void {
+    const history = historyRef.current;
+    if (history) {
+      followHistory.current = history.scrollHeight - history.clientHeight - history.scrollTop < 24;
+    }
+  }
+
+  return (
+    <main className="chat">
+      <header className="chat__header">
+        <div className="chat__current">
+          <Terminal aria-hidden="true" size={15} />
+          <span>当前对话</span>
+        </div>
+        {chat.runtime && (
+          <span
+            aria-label={runtimeLabel}
+            className={`chat__runtime chat__runtime--${chat.runtime}`}
+            role="img"
+            title={runtimeLabel}
+          >
+            <RuntimeIcon aria-hidden="true" size={12} />
+            <span className="chat__runtime-label">{runtimeLabel}</span>
+          </span>
+        )}
+        {chat.runtime === "harness" && (
+          <button
+            aria-label="设置 DeepSeek API Key"
+            className="chat-icon-button"
+            disabled={!chat.canConfigure}
+            onClick={chat.configureApiKey}
+            title="设置 DeepSeek API Key"
+            type="button"
+          >
+            <KeyRound aria-hidden="true" size={15} />
+          </button>
+        )}
+        <button
+          aria-label="新建对话"
+          className="chat-icon-button chat__new"
+          disabled={!chat.canConfigure}
+          onClick={chat.newSession}
+          title="新建对话并清空当前记录"
+          type="button"
+        >
+          <SquarePen aria-hidden="true" size={15} />
+        </button>
+      </header>
+      <div
+        aria-label="聊天记录"
+        className="chat__history"
+        onScroll={rememberScrollPosition}
+        ref={historyRef}
+        role="log"
+        tabIndex={0}
+      >
+        {chat.messages.length === 0 ? (
+          <div className="chat__empty">
+            <div aria-hidden="true" className="chat__brand-mark"><Terminal size={30} strokeWidth={1.7} /></div>
+            <h1>DSH Code</h1>
+          </div>
+        ) : (
+          <ol className="chat__messages">
+            {chat.messages.map((message, index) => <MessageEntry key={index} message={message} />)}
+          </ol>
+        )}
+      </div>
+
+      <div className="chat__dock">
+        {chat.status === "awaitingPermission" && chat.authorization && (
+          <PermissionPrompt
+            authorization={chat.authorization}
+            decide={chat.decidePermission}
+            sendToModel={chat.runtime === "harness"}
+          />
+        )}
+        <ChatComposer chat={chat} />
+      </div>
+    </main>
+  );
+}
+
+/** 以纯文本呈现消息和演示摘录，文件标签保留提交时的名称。 */
+function MessageEntry({ message }: { readonly message: ChatMessage }) {
+  const user = message.role === "user";
+  const Icon = user ? UserRound : Terminal;
+  return (
+    <li className={`chat__message chat__message--${message.role}`}>
+      <div className="chat__message-role">
+        <span className="chat__message-avatar"><Icon aria-hidden="true" size={13} /></span>
+        <span>{user ? "你" : "DeepSeek"}</span>
+        {message.demo && <span className="chat__message-source">演示回复</span>}
+      </div>
+      <div className="chat__message-content">{message.content}</div>
+      {message.files && message.files.length > 0 && (
+        <ul aria-label="该消息引用的文件" className="chat__message-files">
+          {message.files.map((file) => (
+            <li className="chat-chip" key={file.id} title={file.path}>
+              <FileText aria-hidden="true" size={12} />
+              <span className="chat-chip__text">{file.name}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}

@@ -1,0 +1,92 @@
+{
+  "name": "dsh-code",
+  "displayName": "DSH Code",
+  "description": "通过 DeepSeek Harness SDK 提供对话的 VS Code 辅助侧栏。",
+  "version": "0.1.0",
+  "private": true,
+  "publisher": "dsh-code-dev",
+  "type": "module",
+  "main": "./dist/extension.cjs",
+  "packageManager": "pnpm@12.14.0",
+  "engines": {
+    "node": ">=24.9",
+    "vscode": "^1.147.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test",
+    "test:harness": "node scripts/smokeHarness.mjs",
+    "vscode:prepublish": "node build.mjs && node scripts/writeThirdPartyNotices.mjs",
+    "package:vsix": "vsce package --no-dependencies --no-rewrite-relative-links --allow-missing-repository --skip-license --out dist/"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "dshCode.clearApiKey",
+        "title": "DSH Code: 清除已保存的 DeepSeek API Key"
+      }
+    ],
+    "configuration": {
+      "title": "DSH Code",
+      "properties": {
+        "dshCode.runtime": {
+          "type": "string",
+          "enum": ["harness", "demo"],
+          "enumDescriptions": ["使用 Harness SDK。", "仅在本机生成演示回复。"],
+          "default": "harness",
+          "scope": "machine",
+          "description": "会话运行方式。修改后重载 VS Code 窗口。"
+        },
+        "dshCode.harness.nodeExecutable": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "本机 Node.js 24.9 或以上版本的可执行文件绝对路径。留空时使用 DSH_CODE_NODE_EXECUTABLE 或 PATH。"
+        },
+        "dshCode.harness.cliEntry": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "与扩展 SDK 同版本的 @deepseek-ai/dsh/lib/bin.js 绝对路径。留空时使用 DSH_CODE_CLI_ENTRY 或项目依赖。"
+        }
+      }
+    },
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "dshCode",
+          "title": "DSH Code",
+          "icon": "resources/activity-bar.svg"
+        }
+      ]
+    },
+    "views": {
+      "dshCode": [
+        {
+          "id": "dshCode.chat",
+          "name": "聊天",
+          "type": "webview"
+        }
+      ]
+    }
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-sdk-client": "0.2.2-rc.5",
+    "lucide-react": "^1.77.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@types/vscode": "1.100.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  }
+}

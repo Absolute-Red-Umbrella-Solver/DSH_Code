@@ -1,0 +1,12 @@
+# VSIX 只包含运行所需的文件、说明与许可声明。新增运行资源时显式登记。
+**
+!package.json
+!README.md
+!docs/项目计划.md
+!docs/项目记忆与交接.md
+!resources/activity-bar.svg
+!dist/extension.cjs
+!dist/harness-worker.mjs
+!dist/webview/main.js
+!dist/webview/main.css
+!dist/THIRD_PARTY_NOTICES.txt
