@@ -41,13 +41,14 @@ $env:DSH_CODE_CLI_ENTRY = node -e "const fromSdk = require('node:module').create
 
 ### 权限和会话
 
+- 侧栏通过 SDK 启动 `sdk-minimal`，并在启动补丁中启用 Harness 内置身份声明。新会话的系统提示词以 `You are an AI agent powered by DeepSeek Harness.` 开头。安装新版 VSIX 后重载 VS Code，点击新建对话可在独立的上下文中复测。
 - 默认每轮确认是否将所选文件的文本发给模型。每轮最多引用 6 个本地 UTF-8 文件，每个最多 32 KiB。原生工具和命令执行未开放。
 - 模型、凭据和服务地址不变时继续使用当前 SDK 会话。切换模型或更换凭据、服务地址后使用独立上下文，界面保留旧消息供查看；新建会话会清空界面。扩展重载后不恢复界面历史。
 - 用量取自当前 SDK 上下文最近一次成功回复上报的输入 token（含缓存读写），不将输出计作输入用量。更换凭据后的第一轮发送会清除旧用量。未上报的用量或上限会明确标注，演示则标注估算。
 
 ### 验证和调试
 
-`pnpm typecheck` 检查类型，`pnpm test` 运行单元测试，构建后用 `pnpm test:harness` 验证实际 SDK 与本机模拟模型通信。回环测试不使用真实凭据或 Web 服务。真实模型调用失败时先看侧栏错误，再通过 `F5` 的调试控制台和宿主断点排查 `src/extension/harness/readHarnessLaunch.ts`。扩展不向 Webview 转发 SDK 原始错误或凭据。
+`pnpm typecheck` 检查类型，`pnpm test` 运行单元测试，构建后用 `pnpm test:harness` 验证实际 SDK 与本机模拟模型通信。回环测试使用合成凭据，同时检查出站请求的 `system` 首段和原有角色前缀。真实模型调用失败时先看侧栏错误，再通过 `F5` 的调试控制台和宿主断点排查 `src/extension/harness/readHarnessLaunch.ts`。扩展不向 Webview 转发 SDK 原始错误或凭据。
 
 Windows 下已通过扩展使用的工作进程完成一次官方 Flash 模型调用，取得真实回复和用量。VS Code 侧栏的真实模型操作及 Pro 模型仍需验收，详见[项目计划](docs/项目计划.md)。
 

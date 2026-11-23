@@ -13,6 +13,8 @@ const MOCK_KEY = 'dsh-code-loopback-fixture';
 const MOCK_SAVED_KEY = `dsh-code-paste-fixture-${'78_ab-CD'.repeat(8)}-end`;
 const MOCK_REPLACEMENT_KEY = `dsh-code-replacement-fixture-${'aB7_-42'.repeat(9)}-end`;
 const MOCK_REPLY = 'DSH_CODE_SDK_SMOKE_OK';
+const HARNESS_IDENTITY = 'You are an AI agent powered by DeepSeek Harness.';
+const SDK_DEFAULT_PERSONA = 'You are a helpful software engineer assistant.';
 const FLASH = 'deepseek-flash';
 const PRO = 'deepseek-v4-pro';
 const FIRST_PROMPT = '/help';
@@ -230,7 +232,14 @@ try {
   assert.ok(conversation.snapshot.messages.some(({ content }) => content === SAVED_KEY_PROMPT), '侧栏仍应保留已显示的消息。');
 
   assert.deepEqual(fixture.requests.map(({ model }) => model), [FLASH, FLASH, PRO, PRO, PRO, PRO]);
-  for (const body of fixture.requests) {
+  for (const [index, body] of fixture.requests.entries()) {
+    const request = `第 ${index + 1} 次回环请求（${body.model}）`;
+    assert.ok(typeof body.system === 'string' && body.system.startsWith(HARNESS_IDENTITY),
+      `${request}的系统提示词应以 Harness 官方身份开头。`);
+    assert.equal(body.system.lastIndexOf(HARNESS_IDENTITY), 0,
+      `${request}的系统提示词应只包含一次 Harness 官方身份。`);
+    assert.ok(body.system.startsWith(`\n\n${SDK_DEFAULT_PERSONA}`, HARNESS_IDENTITY.length),
+      `${request}的系统提示词应在官方身份之后保留 SDK 默认角色。`);
     // Flash 的工具历史适配可发送空数组，但不得发送任何工具定义。
     if (Object.hasOwn(body, 'tools')) assert.deepEqual(body.tools, []);
     for (const key of ['dsh_session_log', 'dsh_plugin_packages']) {

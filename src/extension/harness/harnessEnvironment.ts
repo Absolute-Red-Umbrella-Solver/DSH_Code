@@ -1,8 +1,18 @@
 import { mkdir, mkdtemp, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, join } from 'node:path';
 
-// sdk-minimal 仍启用原生工具和可选的服务端数据上报，由末层补丁明确关闭。
+// 末层补丁为侧栏启用框架身份，并关闭原生工具和可选的服务端数据上报。
 const CHAT_PROFILE_PATCH = [
+  {
+    id: 'system-prompt',
+    name: '@deepseek-ai/dsh-system-prompt',
+    // Cordis 按项替换整个 config，需要保留 sdk-minimal 的上下文开关和角色前缀。
+    config: {
+      includeHarnessIdentity: true,
+      includeRuntimeContext: false,
+      personaPrefix: 'You are a helpful software engineer assistant.',
+    },
+  },
   { id: 'sandbox-policy', config: { mode: 'read-only' } },
   ...[
     'persistent-pwsh',
