@@ -1,10 +1,12 @@
 import { fork } from 'node:child_process';
 import type { HarnessLaunch } from './readHarnessLaunch.ts';
-import type { HarnessWorkerMessage, HarnessWorkerReply, HarnessWorkerRequest } from './workerProtocol.ts';
+import type { HarnessWorkerCommand, HarnessWorkerMessage, HarnessWorkerReply, HarnessWorkerRequest } from './workerProtocol.ts';
 
 const TURN_TIMEOUT_MS = 180_000;
 // SDK 的 shutdown、EOF 和终止阶梯最多等待约 13 秒，需要留出关闭及 IPC 缓冲时间。
 const SHUTDOWN_GRACE_MS = 20_000;
+const CANCELLED = 'Harness 工作进程已取消。';
+const SHUTDOWN_UNCONFIRMED = '停止时未能确认 Harness 子进程已退出。';
 type WorkerTurn = Pick<HarnessWorkerRequest, 'modelId' | 'prompt' | 'sessionId'>;
 type WorkerOptions = {
   readonly env?: NodeJS.ProcessEnv;
@@ -23,7 +25,7 @@ export async function runHarnessWorker(
   turn: WorkerTurn,
   { env = process.env, onAccepted, signal }: WorkerOptions,
 ): Promise<HarnessWorkerReply> {
-  if (signal?.aborted) return { ok: false, error: 'Harness 工作进程已取消。' };
+  if (signal?.aborted) return { ok: false, error: CANCELLED };
   if (!env.DEEPSEEK_API_KEY?.trim()) {
     return { ok: false, error: '请在侧栏设置 DeepSeek API Key，或在启动 VS Code 前设置 DEEPSEEK_API_KEY。' };
   }
@@ -46,16 +48,26 @@ export async function runHarnessWorker(
     let forceStop: NodeJS.Timeout | undefined;
     let closed = false;
 
-    function stop(reason: string): void {
+    function stop(reason: string, preserveReceipts = false): void {
       if (closed || stopReason) return;
       stopReason = reason;
-      // IPC 断开通知工作进程先调用 SDK.close，避免强制终止后留下 CLI。
-      if (child.connected) child.disconnect();
+      if (child.connected) {
+        if (preserveReceipts) {
+          // SDK 入队回执可能与停止交错。保持 IPC 直到工作进程关闭，以便保留会话。
+          const command: HarnessWorkerCommand = { type: 'cancel' };
+          child.send(command, (error) => {
+            if (error && child.connected) child.disconnect();
+          });
+        } else {
+          // 通道故障或超时仍以 IPC 断开通知子进程调用 SDK.close。
+          child.disconnect();
+        }
+      }
       forceStop = setTimeout(() => child.kill(), SHUTDOWN_GRACE_MS);
     }
 
     const deadline = setTimeout(() => stop('Harness 响应超时，请检查模型服务后再试。'), TURN_TIMEOUT_MS);
-    const abort = () => stop('Harness 工作进程已取消。');
+    const abort = () => stop(CANCELLED, true);
     signal?.addEventListener('abort', abort, { once: true });
     child.on('error', () => stop('无法启动或关闭 Harness 工作进程，请检查本机 Node.js 配置。'));
     child.on('message', (message: HarnessWorkerMessage) => {
@@ -77,11 +89,17 @@ export async function runHarnessWorker(
       if (!stopReason && code === 0 && reply) {
         resolve(reply);
       } else {
+        const acknowledged = sessionId ?? (reply?.ok || reply?.accepted ? reply.sessionId : undefined);
+        const shutdownFailed = Boolean(stopReason && child.pid && code !== 0)
+          || reply?.ok === false && reply.shutdownFailed === true;
         resolve({
           ok: false,
-          error: stopReason ?? 'Harness 工作进程意外结束，请检查 Node.js 与 CLI 版本。',
-          sessionId,
-          accepted: sessionId ? true : undefined,
+          error: shutdownFailed
+            ? SHUTDOWN_UNCONFIRMED
+            : stopReason ?? 'Harness 工作进程意外结束，请检查 Node.js 与 CLI 版本。',
+          shutdownFailed: shutdownFailed ? true : undefined,
+          sessionId: acknowledged,
+          accepted: acknowledged ? true : undefined,
         });
       }
     });

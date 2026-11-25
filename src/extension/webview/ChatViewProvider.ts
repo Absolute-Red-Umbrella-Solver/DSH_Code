@@ -2,6 +2,7 @@ import type { Uri, WebviewView, WebviewViewProvider } from 'vscode';
 import type { HostToWebviewMessage } from '../../shared/protocol/chat.ts';
 import type { ChatConversation } from '../chat/ChatConversation.ts';
 import { pickWorkspaceChatFiles, WorkspaceChatFileError } from '../chat/WorkspaceChatFiles.ts';
+import { copyChatCode, openChatExternalLink, openChatWorkspaceFile } from './chatMessageActions.ts';
 import { readChatRequest } from './readChatRequest.ts';
 import { renderChatPage } from './renderChatPage.ts';
 
@@ -10,6 +11,7 @@ export class ChatViewProvider implements WebviewViewProvider {
   private view: WebviewView | undefined;
   private pickingFiles = false;
   private configuringApiKey = false;
+  private confirmingExternalLink = false;
   private sessionVersion = 0;
   private readonly assetsRoot: Uri;
   private readonly conversation: ChatConversation;
@@ -59,11 +61,23 @@ export class ChatViewProvider implements WebviewViewProvider {
       case 'decidePermission':
         await this.conversation.decidePermission(request.authorizationId, request.allow, () => this.publishState());
         return;
+      case 'cancel':
+        this.conversation.cancel(request.requestId, () => this.publishState());
+        return;
       case 'pickFiles':
         await this.pickFiles();
         return;
       case 'configureApiKey':
         await this.openApiKeySettings();
+        return;
+      case 'openExternal':
+        await this.confirmExternalLink(request.url);
+        return;
+      case 'openFile':
+        await openChatWorkspaceFile(request.path);
+        return;
+      case 'copyCode':
+        await copyChatCode(request.text);
         return;
       case 'removeFile':
         this.conversation.removeFile(request.fileId);
@@ -79,6 +93,17 @@ export class ChatViewProvider implements WebviewViewProvider {
         break;
     }
     this.publishState();
+  }
+
+  /** 确认框存在时忽略重复点击。 */
+  private async confirmExternalLink(url: string): Promise<void> {
+    if (this.confirmingExternalLink) return;
+    this.confirmingExternalLink = true;
+    try {
+      await openChatExternalLink(url);
+    } finally {
+      this.confirmingExternalLink = false;
+    }
   }
 
   /** 空闲时只打开一个宿主密码框，避免快速连点导致重复写入。 */

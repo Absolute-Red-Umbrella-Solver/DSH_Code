@@ -20,7 +20,10 @@ export function readChatState(value: unknown): ChatState | undefined {
 /** 校验界面实际读取的字段，包括授权界面所需的完整文件清单。 */
 function isChatState(value: unknown): value is ChatState {
   if (!isRecord(value)) return false;
-  const { runtime, status, messages, modelId, permissionMode, attachments, context, authorization, submission, error } = value;
+  const {
+    runtime, status, messages, modelId, permissionMode, attachments, context,
+    authorization, submission, error, activeRequestId, stopping, stopped,
+  } = value;
   return (
     (runtime === "demo" || runtime === "harness") &&
     (status === "idle" || status === "running" || status === "awaitingPermission" || status === "error") &&
@@ -33,6 +36,9 @@ function isChatState(value: unknown): value is ChatState {
     (runtime === "demo" || context.source !== "estimate") &&
     (authorization === undefined ? status !== "awaitingPermission" : isAuthorization(authorization)) &&
     (submission === undefined || isSubmission(submission)) &&
+    (activeRequestId === undefined || status === "running" && typeof activeRequestId === "string" && activeRequestId.length > 0) &&
+    (stopping === undefined || stopping === true && activeRequestId !== undefined) &&
+    (stopped === undefined || stopped === true && status === "idle") &&
     (error === undefined || typeof error === "string")
   );
 }

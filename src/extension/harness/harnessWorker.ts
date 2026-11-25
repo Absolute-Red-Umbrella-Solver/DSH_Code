@@ -11,7 +11,7 @@ type TurnStage = 'prepare' | 'start' | 'resume' | 'prompt' | 'wait';
 /**
  * 用独立 Node 工作进程驱动一轮 SDK 对话，拿到结果后回收 CLI。
  * @param request 扩展宿主校验后提供的路径、模型、提示词和会话标识。
- * @param signal 扩展宿主关闭 IPC 时中止当前运行。
+ * @param signal 扩展宿主请求停止或关闭 IPC 时中止当前运行。
  */
 async function runTurn(request: HarnessWorkerRequest, signal: AbortSignal): Promise<HarnessWorkerReply> {
   let stage: TurnStage = 'prepare';
@@ -68,8 +68,10 @@ async function runTurn(request: HarnessWorkerRequest, signal: AbortSignal): Prom
       await client.prompt(session.id, [{ type: 'text', text: request.prompt }]);
       acceptedSession = session.id;
       send({ type: 'accepted', sessionId: session.id });
+      signal.throwIfAborted();
       stage = 'wait';
       await client.request('session/wait', { sessionId: session.id });
+      signal.throwIfAborted();
       reply = readHarnessTurn(subscription, session.id);
     } finally {
       subscription.close();
@@ -86,6 +88,7 @@ async function runTurn(request: HarnessWorkerRequest, signal: AbortSignal): Prom
       reply = {
         ok: false,
         error: 'Harness 关闭时未能确认子进程已退出。',
+        shutdownFailed: true,
         accepted: acceptedSession ? true : undefined,
         sessionId: acceptedSession,
       };
@@ -125,7 +128,10 @@ function readRequest(value: unknown): HarnessWorkerRequest | undefined {
 
 /** 在同一 IPC 通道顺序派发回执与结果，发送最终结果后结束 IPC。 */
 function send(message: HarnessWorkerMessage): void {
-  if (!process.connected || !process.send) return;
+  if (!process.connected || !process.send) {
+    if (!('type' in message) && !message.ok && message.shutdownFailed) process.exitCode = 1;
+    return;
+  }
   process.send(message, (error) => {
     if (error) process.exitCode = 1;
     if (!('type' in message) && process.connected) process.disconnect();
@@ -133,8 +139,15 @@ function send(message: HarnessWorkerMessage): void {
 }
 
 const lifetime = new AbortController();
+let requestReceived = false;
 process.once('disconnect', () => lifetime.abort());
-process.once('message', (value: unknown) => {
+process.on('message', (value: unknown) => {
+  if (value && typeof value === 'object' && 'type' in value && value.type === 'cancel') {
+    lifetime.abort();
+    return;
+  }
+  if (requestReceived) return;
+  requestReceived = true;
   const [major, minor] = process.versions.node.split('.').map(Number);
   if (process.versions.electron || major < 24 || (major === 24 && minor < 9)) {
     send({ ok: false, error: '请为 Harness 配置 Node.js 24.9 或以上版本。' });

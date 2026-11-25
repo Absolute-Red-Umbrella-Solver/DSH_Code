@@ -30,7 +30,7 @@
   margin-top: 2px;
 }
 
-.chat-composer__status svg {
+.chat-composer__status .chat-composer__spinner {
   animation: chat-spinner 0.85s linear infinite;
 }
 
@@ -365,7 +365,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .chat-composer__status svg {
+  .chat-composer__status .chat-composer__spinner {
     animation: none;
   }
 }

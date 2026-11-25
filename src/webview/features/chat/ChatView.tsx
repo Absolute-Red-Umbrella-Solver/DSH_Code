@@ -1,9 +1,17 @@
-import { useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { FileText, FlaskConical, KeyRound, Plug, SquarePen, Terminal, UserRound } from "lucide-react";
 import type { ChatMessage } from "../../../shared/protocol/chat.ts";
+import { postToHost } from "../../platform/vscode.ts";
 import { ChatComposer } from "./ChatComposer.tsx";
+import { MessageMarkdown, type MessageMarkdownActions } from "./MessageMarkdown.tsx";
 import { PermissionPrompt } from "./PermissionPrompt.tsx";
 import { useChat } from "./useChat.ts";
+
+const messageActions: MessageMarkdownActions = {
+  openExternal: (url) => postToHost({ type: "openExternal", url }),
+  openFile: (path) => postToHost({ type: "openFile", path }),
+  copyCode: (text) => postToHost({ type: "copyCode", text }),
+};
 
 /**
  * 组织聊天面板的顶部操作、消息区和底部输入。
@@ -16,6 +24,19 @@ export function ChatView() {
   const runtimeLabel = isDemo ? "本地演示" : "Harness SDK";
   const historyRef = useRef<HTMLDivElement>(null);
   const followHistory = useRef(true);
+  const { canStop, stop } = chat;
+
+  useEffect(() => {
+    if (!canStop) return;
+    function stopOnEscape(event: KeyboardEvent): void {
+      // 菜单和输入法先处理自己的 Escape。
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.key !== "Escape") return;
+      event.preventDefault();
+      stop();
+    }
+    window.addEventListener("keydown", stopOnEscape);
+    return () => window.removeEventListener("keydown", stopOnEscape);
+  }, [canStop, stop]);
 
   useLayoutEffect(() => {
     const history = historyRef.current;
@@ -107,7 +128,7 @@ export function ChatView() {
   );
 }
 
-/** 以纯文本呈现消息和演示摘录，文件标签保留提交时的名称。 */
+/** 仅将模型回复渲染为 Markdown，用户消息和演示的文件摘录保留原样。 */
 function MessageEntry({ message }: { readonly message: ChatMessage }) {
   const user = message.role === "user";
   const Icon = user ? UserRound : Terminal;
@@ -118,7 +139,9 @@ function MessageEntry({ message }: { readonly message: ChatMessage }) {
         <span>{user ? "你" : "DeepSeek"}</span>
         {message.demo && <span className="chat__message-source">演示回复</span>}
       </div>
-      <div className="chat__message-content">{message.content}</div>
+      {user || message.demo
+        ? <div className="chat__message-content">{message.content}</div>
+        : <MessageMarkdown actions={messageActions} content={message.content} />}
       {message.files && message.files.length > 0 && (
         <ul aria-label="该消息引用的文件" className="chat__message-files">
           {message.files.map((file) => (

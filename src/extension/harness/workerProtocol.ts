@@ -8,6 +8,9 @@ export type HarnessWorkerRequest = {
   readonly sessionId?: string;
 };
 
+/** 保持 IPC 连通地请求关闭当前一轮，便于继续接收入队回执。 */
+export type HarnessWorkerCommand = HarnessWorkerRequest | { readonly type: 'cancel' };
+
 /** 最近一次模型请求的输入用量，包含缓存命中与缓存写入。 */
 export type HarnessWorkerUsage = {
   readonly usedTokens: number;
@@ -28,7 +31,14 @@ export type HarnessWorkerReply =
       readonly usage?: HarnessWorkerUsage;
       readonly modelContext?: HarnessWorkerModelContext;
     }
-  | { readonly ok: false; readonly error: string; readonly accepted?: true; readonly sessionId?: string };
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly accepted?: true;
+      readonly sessionId?: string;
+      /** SDK 关闭未确认 CLI 已退出，停止操作不能按成功反馈。 */
+      readonly shutdownFailed?: true;
+    };
 
 /** 排队确认先于结果发送，宿主可据此清空草稿并继续等待回复。 */
 export type HarnessWorkerMessage =

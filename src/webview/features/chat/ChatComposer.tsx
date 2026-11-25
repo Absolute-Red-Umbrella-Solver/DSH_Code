@@ -1,5 +1,5 @@
 import { useRef, type FormEvent, type KeyboardEvent } from "react";
-import { ArrowUp, CircleAlert, Cpu, FileText, LoaderCircle, Paperclip, Shield, X } from "lucide-react";
+import { ArrowUp, CircleAlert, Cpu, FileText, LoaderCircle, Paperclip, Shield, Square, X } from "lucide-react";
 import {
   MAX_PROMPT_LENGTH,
   PERMISSION_MODES,
@@ -48,10 +48,13 @@ export function ChatComposer({ chat }: ChatComposerProps) {
     description: runtime === "harness" ? MODEL_FILE_PERMISSIONS[mode] : PERMISSION_COPY[mode].description,
   }));
   const pendingSend = chat.isSubmitting && chat.status !== "awaitingPermission";
+  const running = chat.status === "running";
   const loadingText =
     chat.status === "initializing" ? "正在读取会话" :
-    chat.status === "running" ? "正在处理消息" :
+    chat.stopping ? "正在停止" :
+    running ? "正在处理消息" :
     pendingSend ? "正在发送" : undefined;
+  const sendLabel = chat.stopping ? "正在停止" : running ? "停止生成" : "发送";
 
   function submitForm(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
@@ -60,6 +63,9 @@ export function ChatComposer({ chat }: ChatComposerProps) {
 
   /** 只有普通回车会发送，输入法确认和 Shift+Enter 由文本框处理。 */
   function handlePromptKey(event: KeyboardEvent<HTMLTextAreaElement>): void {
+    if (event.key === "Escape" && (composing.current || event.nativeEvent.isComposing)) {
+      event.stopPropagation();
+    }
     if (event.key !== "Enter" || event.shiftKey || composing.current || event.nativeEvent.isComposing) return;
     event.preventDefault();
     chat.submit();
@@ -70,8 +76,13 @@ export function ChatComposer({ chat }: ChatComposerProps) {
       {chat.error && (
         <p className="chat-composer__error" role="alert"><CircleAlert aria-hidden="true" size={14} />{chat.error}</p>
       )}
-      {loadingText && (
-        <p className="chat-composer__status" role="status"><LoaderCircle aria-hidden="true" size={13} />{loadingText}</p>
+      {(loadingText || chat.stopped) && (
+        <p className="chat-composer__status" role="status">
+          {loadingText
+            ? <LoaderCircle aria-hidden="true" className="chat-composer__spinner" size={13} />
+            : <Square aria-hidden="true" size={12} />}
+          {loadingText ?? "已停止"}
+        </p>
       )}
       <div className="chat-composer__context-row">
         <button className="chat-composer__attach" disabled={!chat.canConfigure} onClick={chat.pickFiles} type="button">
@@ -118,13 +129,17 @@ export function ChatComposer({ chat }: ChatComposerProps) {
             />
           </div>
           <button
-            aria-label="发送"
+            aria-keyshortcuts={chat.canStop ? "Escape" : undefined}
+            aria-label={sendLabel}
             className="chat-composer__send"
-            disabled={!chat.canSubmit}
-            title="发送"
-            type="submit"
+            disabled={running ? !chat.canStop : !chat.canSubmit}
+            onClick={running ? chat.stop : undefined}
+            title={chat.canStop ? "停止生成 (Esc)" : sendLabel}
+            type={running ? "button" : "submit"}
           >
-            <ArrowUp aria-hidden="true" size={17} strokeWidth={2.4} />
+            {running
+              ? <Square aria-hidden="true" fill="currentColor" size={12} />
+              : <ArrowUp aria-hidden="true" size={17} strokeWidth={2.4} />}
           </button>
         </div>
       </div>

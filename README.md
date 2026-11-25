@@ -1,6 +1,6 @@
 # DSH Code 项目说明
 
-DSH Code 是 VS Code 右侧的会话扩展，使用 TypeScript 扩展宿主和 React Webview。默认由官方 DeepSeek Harness SDK 驱动会话，支持文本收发、消息记录、经授权的项目文件引用、模型切换及 SDK 上报的上下文用量。也可显式选择本地演示。
+DSH Code 是 VS Code 右侧的会话扩展，使用 TypeScript 扩展宿主和 React Webview。默认由官方 DeepSeek Harness SDK 驱动会话，支持 Markdown 回复、停止生成、经授权的项目文件引用、模型切换及 SDK 上报的上下文用量。也可显式选择本地演示。
 
 SDK 使用标准输入输出与它启动的同版本 Harness CLI 通信。扩展不安装 DSH 原生插件，也不连接用户已正常启动的 `dsh web`、使用其令牌或共享原有 Web 会话。SDK 支持的连接方式见[官方 SDK 使用文档](https://unpkg.com/@deepseek-ai/dsh-sdk-client@0.2.2-rc.5/README.zh.md#use-this-package)。
 
@@ -45,6 +45,11 @@ $env:DSH_CODE_CLI_ENTRY = node -e "const fromSdk = require('node:module').create
 - 默认每轮确认是否将所选文件的文本发给模型。每轮最多引用 6 个本地 UTF-8 文件，每个最多 32 KiB。原生工具和命令执行未开放。
 - 模型、凭据和服务地址不变时继续使用当前 SDK 会话。切换模型或更换凭据、服务地址后使用独立上下文，界面保留旧消息供查看；新建会话会清空界面。扩展重载后不恢复界面历史。
 - 用量取自当前 SDK 上下文最近一次成功回复上报的输入 token（含缓存读写），不将输出计作输入用量。更换凭据后的第一轮发送会清除旧用量。未上报的用量或上限会明确标注，演示则标注估算。
+
+### 停止生成与查看回复
+
+- 生成时点击停止按钮，或在侧栏内按 `Esc`。显示「已停止」后可以继续提问。已经入队的用户消息留在原会话，尚未入队的草稿保留在输入框。
+- Harness 回复支持 Markdown 列表、表格和代码高亮。每个代码块右上角可复制。HTTP(S) 外链须在 VS Code 确认，行内代码中的相对路径（如 `src/extension.ts:26`）可打开受信任的本地工作区文件。在多根工作区中，路径须指向唯一文件。
 
 ### 验证和调试
 

@@ -1,10 +1,12 @@
 import {
   CHAT_MODELS,
   HARNESS_CHAT_MODELS,
+  MAX_CLIPBOARD_TEXT_LENGTH,
   MAX_PROMPT_LENGTH,
   PERMISSION_MODES,
   type WebviewToHostMessage,
 } from '../../shared/protocol/chat.ts';
+import { readExternalChatUrl, readWorkspaceChatLink } from '../../shared/protocol/chatLinks.ts';
 
 /**
  * 在宿主入口校验 Webview 消息，并构造只包含允许字段的新对象。
@@ -33,6 +35,25 @@ export function readChatRequest(value: unknown): WebviewToHostMessage | undefine
     case 'removeFile':
       if ('fileId' in value && isMessageId(value.fileId)) {
         return { type: 'removeFile', fileId: value.fileId };
+      }
+      break;
+    case 'cancel':
+      if ('requestId' in value && isMessageId(value.requestId)) {
+        return { type: 'cancel', requestId: value.requestId };
+      }
+      break;
+    case 'openExternal': {
+      const url = 'url' in value && readExternalChatUrl(value.url);
+      return url ? { type: 'openExternal', url } : undefined;
+    }
+    case 'openFile':
+      if ('path' in value && typeof value.path === 'string' && readWorkspaceChatLink(value.path)) {
+        return { type: 'openFile', path: value.path };
+      }
+      break;
+    case 'copyCode':
+      if ('text' in value && typeof value.text === 'string' && value.text.length <= MAX_CLIPBOARD_TEXT_LENGTH) {
+        return { type: 'copyCode', text: value.text };
       }
       break;
     case 'setPermission': {

@@ -22,15 +22,26 @@ export type PromptInput = {
 /** 执行器返回本轮回复及可用指标，或可以直接展示的失败提示。 */
 export type PromptResult =
   | { ok: true; answer: string; demo?: true; context?: ContextUsage }
-  | { ok: false; error: string };
+  | { ok: false; error: string; shutdownFailed?: true };
 
 /**
  * @param accept 运行时确认入队后触发，宿主据此保存消息并清除对应草稿。
  * @param resetUsage 运行时改用新上下文时触发，避免继续展示旧会话的用量。
+ * @param signal 用户要求停止本轮时中止，执行器须先回收资源再结算。
  */
-export type RunPrompt = (input: PromptInput, accept: () => void, resetUsage: () => void) => Promise<PromptResult>;
+export type RunPrompt = (
+  input: PromptInput,
+  accept: () => void,
+  resetUsage: () => void,
+  signal: AbortSignal,
+) => Promise<PromptResult>;
 
-type Turn = { requestId: string; prompt: string };
+type Turn = {
+  readonly requestId: string;
+  readonly prompt: string;
+  readonly controller: AbortController;
+  executorStarted: boolean;
+};
 type PublishState = () => void;
 type ConversationOptions = { runtime?: ChatRuntime; resetRuntimeSession?: () => void };
 const UNKNOWN_CONTEXT: ContextUsage = { usedTokens: null, limitTokens: null, source: 'unavailable' };
@@ -126,7 +137,18 @@ export class ChatConversation {
 
   /** 在空闲时反馈选择文件的失败，避免覆盖正在确认或执行的轮次。 */
   reportFileError(error: string): void {
-    if (!this.busy) this.update({ status: 'error', error });
+    if (!this.busy) this.update({ status: 'error', stopped: undefined, error });
+  }
+
+  /** 只停止对应的运行中轮次。已启动执行器的轮次须等资源回收后才可继续。 */
+  cancel(requestId: string, publish: PublishState): void {
+    const turn = this.activeTurn;
+    if (!turn || turn.requestId !== requestId || this.state.status !== 'running' || this.state.stopping) return;
+    this.update({ stopping: true });
+    publish();
+    turn.controller.abort();
+    // 附件读取还没有启动运行时，迟到的文本可直接丢弃。
+    if (!turn.executorStarted) this.stopTurn(turn, false, publish);
   }
 
   /**
@@ -146,7 +168,7 @@ export class ChatConversation {
       return;
     }
 
-    const turn = { requestId, prompt };
+    const turn: Turn = { requestId, prompt, controller: new AbortController(), executorStarted: false };
     const hasFiles = this.files.length > 0;
     if (hasFiles && this.state.permissionMode === 'deny') {
       this.rejectTurn(turn, '当前会话禁止读取引用文件。移除引用或切换权限后可重新发送。', publish);
@@ -156,6 +178,7 @@ export class ChatConversation {
     if (hasFiles && this.state.permissionMode === 'ask') {
       this.update({
         status: 'awaitingPermission',
+        stopped: undefined,
         error: undefined,
         authorization: { id: randomUUID(), files: this.state.attachments },
       });
@@ -186,17 +209,24 @@ export class ChatConversation {
 
   /** 读取获准的引用。收到运行时确认后才保存用户消息并清空草稿。 */
   private async runTurn(turn: Turn, publish: PublishState): Promise<void> {
-    this.update({ status: 'running', authorization: undefined, error: undefined });
+    this.update({
+      status: 'running', activeRequestId: turn.requestId, stopped: undefined, authorization: undefined, error: undefined,
+    });
     publish();
+    if (this.activeTurn !== turn) return;
     let files: PromptInput['files'];
     try {
       files = await Promise.all(this.files.map(async (file) => ({ path: file.path, content: await file.read() })));
     } catch (error) {
+      if (this.activeTurn !== turn) return;
       const reason = error instanceof WorkspaceChatFileError ? error.message : '无法读取引用文件。';
       this.rejectTurn(turn, reason, publish);
       return;
     }
+    if (this.activeTurn !== turn) return;
 
+    turn.executorStarted = true;
+    const { signal } = turn.controller;
     let accepted = false;
     const accept = () => {
       if (accepted || this.activeTurn !== turn) return;
@@ -210,25 +240,28 @@ export class ChatConversation {
       if (this.activeTurn !== turn || this.state.runtime !== 'harness' || this.state.context === UNKNOWN_CONTEXT) return;
       this.update({ context: UNKNOWN_CONTEXT });
       publish();
-    });
-    if (result.ok) accept();
+    }, signal);
+    if (result.ok && !signal.aborted) accept();
+    if (signal.aborted) {
+      const error = !result.ok && result.shutdownFailed ? result.error : undefined;
+      this.stopTurn(turn, accepted, publish, error);
+      return;
+    }
     if (!result.ok && !accepted) {
       this.rejectTurn(turn, result.error, publish);
       return;
     }
-    this.activeTurn = undefined;
     if (result.ok) {
-      this.update({
+      this.finishTurn({
         messages: [...this.state.messages, { role: 'assistant', content: result.answer, demo: result.demo }],
         status: 'idle',
         context: this.state.runtime === 'demo'
           ? this.withEstimate([result.answer])
           : result.context ?? UNKNOWN_CONTEXT,
-      });
+      }, publish);
     } else {
-      this.update({ status: 'error', error: result.error });
+      this.finishTurn({ status: 'error', error: result.error }, publish);
     }
-    publish();
   }
 
   /** 在确认本轮入队后，记录当时的引用标签及草稿回执。 */
@@ -246,9 +279,11 @@ export class ChatConversation {
   }
 
   /** 将执行器的意外异常统一转换为可展示的失败结果，避免泄露运行时异常细节。 */
-  private async execute(input: PromptInput, accept: () => void, resetUsage: () => void): Promise<PromptResult> {
+  private async execute(
+    input: PromptInput, accept: () => void, resetUsage: () => void, signal: AbortSignal,
+  ): Promise<PromptResult> {
     try {
-      return await this.runPrompt(input, accept, resetUsage);
+      return await this.runPrompt(input, accept, resetUsage, signal);
     } catch {
       return { ok: false, error: '执行失败，请重试。' };
     }
@@ -256,13 +291,27 @@ export class ChatConversation {
 
   /** 拒绝或读取失败时只回传本轮结果，保留草稿及引用以便重试。 */
   private rejectTurn(turn: Turn, error: string, publish: PublishState): void {
-    this.activeTurn = undefined;
-    this.update({
-      authorization: undefined,
+    this.finishTurn({
       submission: { id: turn.requestId, accepted: false },
       status: 'error',
+      stopped: undefined,
       error,
-    });
+    }, publish);
+  }
+
+  /** 取消只忽略本轮的答复，明确回执是否入队以保留未受理的草稿。 */
+  private stopTurn(turn: Turn, accepted: boolean, publish: PublishState, error?: string): void {
+    this.finishTurn({
+      submission: { id: turn.requestId, accepted },
+      status: error ? 'error' : 'idle',
+      stopped: error ? undefined : true,
+      error,
+    }, publish);
+  }
+
+  private finishTurn(patch: Partial<ChatState>, publish: PublishState): void {
+    this.activeTurn = undefined;
+    this.update({ authorization: undefined, activeRequestId: undefined, stopping: undefined, ...patch });
     publish();
   }
 

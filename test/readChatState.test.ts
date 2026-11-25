@@ -44,3 +44,22 @@ test('界面拒绝运行方式与模型不匹配、伪造的 SDK 估算和无效
     assert.equal(readChatState({ type: 'state', state }), undefined);
   }
 });
+
+test('停止元数据须与轮次状态一致，旧快照仍可读取', () => {
+  for (const state of [
+    { ...HARNESS_STATE, status: 'running' },
+    { ...HARNESS_STATE, status: 'running', activeRequestId: 'request-1', stopping: true },
+    { ...HARNESS_STATE, stopped: true },
+  ]) {
+    assert.strictEqual(readChatState({ type: 'state', state }), state);
+  }
+  for (const state of [
+    { ...HARNESS_STATE, activeRequestId: 'request-1' },
+    { ...HARNESS_STATE, status: 'running', activeRequestId: '' },
+    { ...HARNESS_STATE, status: 'running', stopping: true },
+    { ...HARNESS_STATE, status: 'running', activeRequestId: 'request-1', stopping: 1 },
+    { ...HARNESS_STATE, status: 'running', activeRequestId: 'request-1', stopped: true },
+  ]) {
+    assert.equal(readChatState({ type: 'state', state }), undefined);
+  }
+});

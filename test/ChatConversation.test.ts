@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ChatConversation, type PromptInput, type PromptResult } from '../src/extension/chat/ChatConversation.ts';
 import { WorkspaceChatFileError } from '../src/extension/chat/readWorkspaceChatFile.ts';
+import { HarnessConversationRunner } from '../src/extension/harness/HarnessConversationRunner.ts';
 import type { ChatState, ContextUsage } from '../src/shared/protocol/chat.ts';
+import { readChatState } from '../src/webview/features/chat/readChatState.ts';
 
 const ATTACHMENT = { id: 'notes-file', name: 'notes.md', path: 'docs/notes.md' };
 const UNKNOWN_USAGE: ContextUsage = { usedTokens: null, limitTokens: null, source: 'unavailable' };
@@ -249,6 +251,132 @@ test('SDK 确认入队后即保留用户消息，后续失败也不撤回或重�
     { role: 'user', content: '你好' },
   ]);
   assert.deepEqual(conversation.snapshot.context, UNKNOWN_USAGE);
+});
+
+test('停止请求只影响对应轮次，保留清理期间收到的入队回执并忽略迟到的答复', async () => {
+  let started!: (turn: { signal: AbortSignal; accept: () => void }) => void;
+  const active = new Promise<{ signal: AbortSignal; accept: () => void }>((resolve) => { started = resolve; });
+  let finish!: (result: PromptResult) => void;
+  const running = new Promise<PromptResult>((resolve) => { finish = resolve; });
+  const conversation = new ChatConversation(async ({ prompt }, accept, _resetUsage, signal) => {
+    if (prompt === '长轮次') {
+      started({ accept, signal });
+      return running;
+    }
+    accept();
+    return { ok: true, answer: '下一轮答复' };
+  }, { runtime: 'harness' });
+  const snapshots: ChatState[] = [];
+  const publish = () => snapshots.push(conversation.snapshot);
+
+  const first = conversation.submit('request-1', '长轮次', publish);
+  const { signal, accept } = await active;
+  conversation.cancel('stale-request', publish);
+  assert.equal(signal.aborted, false);
+  conversation.cancel('request-1', publish);
+  conversation.cancel('request-1', publish);
+  assert.equal(signal.aborted, true);
+  assert.equal(conversation.snapshot.stopping, true);
+  assert.equal(conversation.snapshot.activeRequestId, 'request-1');
+  assert.equal(conversation.startNewSession(), false);
+
+  accept();
+  finish({ ok: true, answer: '不再显示的答复' });
+  await first;
+  assert.deepEqual(conversation.snapshot.submission, { id: 'request-1', accepted: true });
+  assert.deepEqual(conversation.snapshot.messages, [{ role: 'user', content: '长轮次', files: undefined }]);
+  assert.equal(conversation.snapshot.activeRequestId, undefined);
+  assert.equal(conversation.snapshot.stopping, undefined);
+  assert.equal(conversation.snapshot.stopped, true);
+  assert.equal(conversation.snapshot.status, 'idle');
+  assert.equal(conversation.snapshot.error, undefined);
+
+  await conversation.submit('request-2', '继续聊天', publish);
+  assert.deepEqual(conversation.snapshot.messages.map(({ content }) => content), ['长轮次', '继续聊天', '下一轮答复']);
+  assert.equal(conversation.snapshot.stopped, undefined);
+  for (const state of snapshots) assert.strictEqual(readChatState({ type: 'state', state }), state);
+});
+
+test('读取附件时停止会保留草稿回执和引用，已取消的读取不启动模型或覆盖下一轮', async () => {
+  let rejectRead!: (reason: unknown) => void;
+  const reading = new Promise<string>((_resolve, reject) => { rejectRead = reject; });
+  const runs: string[] = [];
+  const conversation = new ChatConversation(async ({ prompt }, accept) => {
+    runs.push(prompt);
+    accept();
+    return { ok: true, answer: '已回复' };
+  }, { runtime: 'harness' });
+  const publish = () => {};
+  conversation.setPermission('allow');
+  conversation.addFiles([{ ...ATTACHMENT, read: () => reading }]);
+  const first = conversation.submit('request-1', '仍需保留的草稿', publish);
+  conversation.cancel('request-1', publish);
+  assert.equal(conversation.snapshot.status, 'idle');
+  assert.equal(conversation.snapshot.stopped, true);
+  assert.deepEqual(conversation.snapshot.submission, { id: 'request-1', accepted: false });
+  assert.deepEqual(conversation.snapshot.messages, []);
+  assert.deepEqual(conversation.snapshot.attachments, [ATTACHMENT]);
+
+  conversation.removeFile(ATTACHMENT.id);
+  await conversation.submit('request-2', '下一轮', publish);
+  const latest = conversation.snapshot;
+  rejectRead(new WorkspaceChatFileError('迟到的读取错误'));
+  await first;
+  assert.strictEqual(conversation.snapshot, latest);
+  assert.deepEqual(runs, ['下一轮']);
+});
+
+test('停止后无法确认 CLI 退出时显示错误，并保留已入队的消息', async () => {
+  let start!: () => void;
+  const started = new Promise<void>((resolve) => { start = resolve; });
+  let finish!: (result: PromptResult) => void;
+  const runtime = new Promise<PromptResult>((resolve) => { finish = resolve; });
+  const conversation = new ChatConversation(async (_input, accept) => {
+    accept();
+    start();
+    return runtime;
+  }, { runtime: 'harness' });
+  const publish = () => {};
+  const turn = conversation.submit('request-1', '开始', publish);
+  await started;
+  conversation.cancel('request-1', publish);
+  finish({ ok: false, error: '未能确认进程退出。', shutdownFailed: true });
+  await turn;
+  assert.equal(conversation.snapshot.status, 'error');
+  assert.equal(conversation.snapshot.error, '未能确认进程退出。');
+  assert.equal(conversation.snapshot.stopped, undefined);
+  assert.deepEqual(conversation.snapshot.submission, { id: 'request-1', accepted: true });
+  assert.equal(conversation.snapshot.messages[0]?.content, '开始');
+});
+
+test('停止路径预检中的 SDK 轮次，不等预检结束或读取凭据', { timeout: 2_000 }, async () => {
+  let startLaunch!: () => void;
+  const launching = new Promise<void>((resolve) => { startLaunch = resolve; });
+  let rejectLaunch!: (reason: unknown) => void;
+  const launch = new Promise<never>((_resolve, reject) => { rejectLaunch = reject; });
+  let credentialReads = 0;
+  const runner = new HarnessConversationRunner(
+    () => {
+      startLaunch();
+      return launch;
+    },
+    async () => {
+      credentialReads += 1;
+      return {};
+    },
+  );
+  const conversation = new ChatConversation(runner.run, { runtime: 'harness' });
+  const publish = () => {};
+  const pending = conversation.submit('request-1', '停止前的草稿', publish);
+  await launching;
+  conversation.cancel('request-1', publish);
+  await pending;
+  assert.equal(conversation.snapshot.status, 'idle');
+  assert.equal(conversation.snapshot.stopped, true);
+  assert.deepEqual(conversation.snapshot.submission, { id: 'request-1', accepted: false });
+  assert.equal(credentialReads, 0);
+  rejectLaunch(new Error('迟到的路径预检错误'));
+  await runner.dispose();
 });
 
 test('SDK 只展示已回传的用量，切换模型和新建会话会重置运行时上下文', async () => {

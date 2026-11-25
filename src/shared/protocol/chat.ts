@@ -6,6 +6,9 @@
 /** 单条输入的 UTF-16 码元上限，与 Webview 文本框的 maxLength 一致。 */
 export const MAX_PROMPT_LENGTH = 16_000;
 
+/** 剪贴板回退请求的 UTF-16 码元上限。 */
+export const MAX_CLIPBOARD_TEXT_LENGTH = 4_000_000;
+
 /** 每轮随消息传给执行器的引用数量上限。 */
 export const MAX_CHAT_ATTACHMENTS = 6;
 
@@ -59,6 +62,11 @@ export type ChatState = {
   readonly runtime: ChatRuntime;
   readonly messages: readonly ChatMessage[];
   readonly status: 'idle' | 'awaitingPermission' | 'running' | 'error';
+  /** 停止请求绑定正在执行的提交，避免旧操作中断新一轮。 */
+  readonly activeRequestId?: string;
+  /** 回收运行时期间仍保持 running，结束后在 idle 展示停止结果。 */
+  readonly stopping?: true;
+  readonly stopped?: true;
   readonly attachments: readonly ChatAttachment[];
   readonly permissionMode: PermissionMode;
   readonly modelId: ChatModelId;
@@ -74,9 +82,13 @@ export type ChatState = {
 export type WebviewToHostMessage =
   | { readonly type: 'ready' | 'pickFiles' | 'newSession' | 'configureApiKey' }
   | { readonly type: 'submit'; readonly requestId: string; readonly prompt: string }
+  | { readonly type: 'cancel'; readonly requestId: string }
   | { readonly type: 'removeFile'; readonly fileId: string }
   | { readonly type: 'setPermission'; readonly mode: PermissionMode }
   | { readonly type: 'setModel'; readonly modelId: ChatModelId }
-  | { readonly type: 'decidePermission'; readonly authorizationId: string; readonly allow: boolean };
+  | { readonly type: 'decidePermission'; readonly authorizationId: string; readonly allow: boolean }
+  | { readonly type: 'openExternal'; readonly url: string }
+  | { readonly type: 'openFile'; readonly path: string }
+  | { readonly type: 'copyCode'; readonly text: string };
 
 export type HostToWebviewMessage = { readonly type: 'state'; readonly state: ChatState };

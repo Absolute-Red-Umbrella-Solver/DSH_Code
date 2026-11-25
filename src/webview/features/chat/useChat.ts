@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CHAT_MODELS,
   MAX_PROMPT_LENGTH,
@@ -56,8 +56,16 @@ export function useChat() {
 
   const prompt = draft.trim();
   const status = state?.status ?? "initializing";
+  const activeRequestId = state?.activeRequestId;
+  const stopping = state?.stopping === true;
+  const canStop = status === "running" && activeRequestId !== undefined && !stopping;
   const canConfigure = state !== null && !isSubmitting && status !== "running" && status !== "awaitingPermission";
   const canSubmit = canConfigure && prompt.length > 0 && prompt.length <= MAX_PROMPT_LENGTH;
+
+  /** 带上当前轮次标识，避免已过时的停止操作影响下一轮。 */
+  const stop = useCallback((): void => {
+    if (canStop && activeRequestId) postToHost({ type: "cancel", requestId: activeRequestId });
+  }, [canStop, activeRequestId]);
 
   /** 提交当前草稿，等待宿主确认后更新聊天记录和输入框。 */
   function submit(): void {
@@ -99,13 +107,17 @@ export function useChat() {
     context: state?.context,
     authorization: state?.authorization,
     status,
+    stopping,
+    stopped: state?.stopped === true,
     error: state?.error,
     draft,
     setDraft,
     canConfigure,
     canSubmit,
+    canStop,
     isSubmitting,
     submit,
+    stop,
     decidePermission,
     configureApiKey,
     pickFiles: () => postToHost({ type: "pickFiles" }),

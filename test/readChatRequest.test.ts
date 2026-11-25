@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readChatRequest } from '../src/extension/webview/readChatRequest.ts';
-import { MAX_PROMPT_LENGTH } from '../src/shared/protocol/chat.ts';
+import { MAX_CLIPBOARD_TEXT_LENGTH, MAX_PROMPT_LENGTH } from '../src/shared/protocol/chat.ts';
 
 test('握手与文本请求仅保留协议允许的字段', () => {
   assert.deepEqual(readChatRequest({ type: 'ready', extra: true }), { type: 'ready' });
@@ -61,4 +61,30 @@ test('模型和权限只能使用允许的选项，授权决定必须是布尔�
   assert.equal(readChatRequest({ ...decision, allow: 'false' }), undefined);
   assert.equal(readChatRequest({ ...decision, authorizationId: '../not-an-id' }), undefined);
   assert.equal(readChatRequest({ type: 'removeFile', fileId: 'a'.repeat(97) }), undefined);
+});
+
+test('停止请求必须携带有效的轮次标识', () => {
+  assert.deepEqual(
+    readChatRequest({ type: 'cancel', requestId: 'turn-1', prompt: 'ignored' }),
+    { type: 'cancel', requestId: 'turn-1' },
+  );
+  assert.equal(readChatRequest({ type: 'cancel' }), undefined);
+  assert.equal(readChatRequest({ type: 'cancel', requestId: '../old-turn' }), undefined);
+});
+
+test('回复中的外链和路径都必须经宿主校验', () => {
+  assert.deepEqual(readChatRequest({ type: 'openExternal', url: 'https://EXAMPLE.com' }),
+    { type: 'openExternal', url: 'https://example.com/' });
+  assert.equal(readChatRequest({ type: 'openExternal', url: 'command:workbench.action.terminal.new' }), undefined);
+  assert.equal(readChatRequest({ type: 'openExternal', url: 'https://name@example.com' }), undefined);
+  assert.deepEqual(readChatRequest({ type: 'openFile', path: 'src/app.ts:12-30', url: 'ignored' }),
+    { type: 'openFile', path: 'src/app.ts:12-30' });
+  assert.equal(readChatRequest({ type: 'openFile', path: '../app.ts' }), undefined);
+});
+
+test('复制回退保持代码原样，只接受限长文本', () => {
+  const text = '\tconst tag = "<code>";\r\n\r\n';
+  assert.deepEqual(readChatRequest({ type: 'copyCode', text }), { type: 'copyCode', text });
+  assert.equal(readChatRequest({ type: 'copyCode', text: [] }), undefined);
+  assert.equal(readChatRequest({ type: 'copyCode', text: ' '.repeat(MAX_CLIPBOARD_TEXT_LENGTH + 1) }), undefined);
 });

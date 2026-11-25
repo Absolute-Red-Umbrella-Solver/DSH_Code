@@ -5,6 +5,9 @@ import type { HarnessLaunch } from './readHarnessLaunch.ts';
 import { runHarnessWorker } from './runHarnessWorker.ts';
 import type { HarnessWorkerReply } from './workerProtocol.ts';
 
+const CANCELLED_TURN = { ok: false, error: 'Harness 工作进程已取消。' } as const;
+type TurnPreparation = { launch: HarnessLaunch; env: NodeJS.ProcessEnv };
+
 /** 将 VS Code 会话的一轮输入映射到 SDK，并管理连续对话的 Harness 会话标识。 */
 export class HarnessConversationRunner {
   private sessionId: string | undefined;
@@ -27,8 +30,9 @@ export class HarnessConversationRunner {
     this.readWorkerEnvironment = readWorkerEnvironment;
   }
 
-  readonly run: RunPrompt = (input, accept, resetUsage) => {
-    const pending = this.runTurn(input, accept, resetUsage);
+  readonly run: RunPrompt = (input, accept, resetUsage, turnSignal) => {
+    const signal = AbortSignal.any([turnSignal, this.lifecycle.signal]);
+    const pending = this.runTurn(input, accept, resetUsage, signal);
     this.pending = pending;
     return pending;
   };
@@ -45,15 +49,17 @@ export class HarnessConversationRunner {
     await this.pending?.catch(() => undefined);
   }
 
-  private async runTurn(input: PromptInput, accept: () => void, resetUsage: () => void): ReturnType<RunPrompt> {
-    let launch: HarnessLaunch;
-    let env: NodeJS.ProcessEnv;
+  private async runTurn(
+    input: PromptInput, accept: () => void, resetUsage: () => void, signal: AbortSignal,
+  ): ReturnType<RunPrompt> {
+    let preparation: TurnPreparation | undefined;
     try {
-      launch = await this.readLaunch();
-      env = await this.readWorkerEnvironment();
+      preparation = await this.prepareTurn(signal);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : '无法准备 Harness SDK。' };
     }
+    if (!preparation || signal.aborted) return CANCELLED_TURN;
+    const { launch, env } = preparation;
 
     if (this.updateCredentialIdentity(env)) resetUsage();
     const result = await runHarnessWorker(launch, {
@@ -62,7 +68,7 @@ export class HarnessConversationRunner {
       sessionId: this.sessionId,
     }, {
       env,
-      signal: this.lifecycle.signal,
+      signal,
       onAccepted: (sessionId) => {
         this.sessionId = sessionId;
         accept();
@@ -73,10 +79,28 @@ export class HarnessConversationRunner {
       this.sessionId = result.sessionId;
       accept();
     }
-    if (!result.ok) return { ok: false, error: result.error };
+    if (!result.ok) return { ok: false, error: result.error, shutdownFailed: result.shutdownFailed };
     // SDK 只在模型上下文变化时发出窗口事件。同一会话续聊时沿用已知上限。
     if (result.modelContext) this.contextLimit = result.modelContext.limitTokens ?? null;
     return { ok: true, answer: result.answer, context: readModelContext(result, this.contextLimit) };
+  }
+
+  /** 启动进程前允许直接停止等待路径和凭据，迟到的结果不再用于启动。 */
+  private async prepareTurn(signal: AbortSignal): Promise<TurnPreparation | undefined> {
+    if (signal.aborted) return;
+    let cancel!: () => void;
+    const cancelled = new Promise<undefined>((resolve) => { cancel = () => resolve(undefined); });
+    const prepare = async () => {
+      const launch = await this.readLaunch();
+      if (signal.aborted) return;
+      return { launch, env: await this.readWorkerEnvironment() };
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      return await Promise.race([prepare(), cancelled]);
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
   }
 
   /** 凭据或服务变化时清除 SDK 历史标识，返回是否需要同步清除界面用量。 */

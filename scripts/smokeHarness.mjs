@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { mkdtemp } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { ChatConversation } from '../src/extension/chat/ChatConversation.ts';
 import { HarnessConversationRunner } from '../src/extension/harness/HarnessConversationRunner.ts';
@@ -23,10 +24,13 @@ const SWITCH_PROMPT = 'DSH Code SDK smoke model switch';
 const AUTH_FAILURE_PROMPT = 'DSH Code SDK smoke authentication error';
 const SAVED_KEY_PROMPT = 'DSH Code SDK smoke saved key';
 const REPLACED_KEY_PROMPT = 'DSH Code SDK smoke replaced key';
+const CANCEL_PROMPT = 'DSH Code SDK smoke cancel';
+const RESUME_PROMPT = 'DSH Code SDK smoke after cancellation';
+const PARTIAL_REPLY = 'partial-reply-to-omit';
 const INPUT_TOKENS = 3 + 11 + 2;
 
 /** 生成 DeepSeek Messages 适配器可以解析的完整 SSE 回复，包含缓存分项。 */
-function modelReply(model) {
+function modelReply(model, stalled = false) {
   const events = [
     {
       type: 'message_start',
@@ -40,11 +44,13 @@ function modelReply(model) {
       },
     },
     { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: MOCK_REPLY } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: stalled ? PARTIAL_REPLY : MOCK_REPLY } },
+  ];
+  if (!stalled) events.push(
     { type: 'content_block_stop', index: 0 },
     { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 6 } },
     { type: 'message_stop' },
-  ];
+  );
   return events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
 }
 
@@ -59,6 +65,8 @@ const messageHasText = (body, role, text) => matchMessageText(body, role, (conte
 /** 固定使用回环地址和临时端口，记录模拟提供商实际收到的请求。 */
 async function startModelFixture() {
   const requests = [];
+  const stalled = Promise.withResolvers();
+  const stalledClosed = Promise.withResolvers();
   let activeKey = MOCK_KEY;
   const server = createServer(async (req, res) => {
     if (req.method !== 'POST' || req.url !== '/v1/messages') {
@@ -75,6 +83,12 @@ async function startModelFixture() {
           .end(JSON.stringify({ error: { type: 'authentication_error', message: 'Mock authentication failure' } }));
         return;
       }
+      if (matchMessageText({ messages: body.messages.slice(-1) }, 'user', (content) => content === CANCEL_PROMPT)) {
+        res.once('close', stalledClosed.resolve);
+        res.writeHead(200, { 'content-type': 'text/event-stream' }).write(modelReply(body.model, true));
+        stalled.resolve();
+        return;
+      }
       res.writeHead(200, { 'content-type': 'text/event-stream' }).end(modelReply(body.model));
     } catch {
       res.writeHead(400).end();
@@ -85,6 +99,8 @@ async function startModelFixture() {
   return {
     baseURL: `http://127.0.0.1:${server.address().port}`,
     requests,
+    stalled: stalled.promise,
+    stalledClosed: stalledClosed.promise,
     rotateKey(key) { activeKey = key; },
     async close() {
       const closed = once(server, 'close');
@@ -120,6 +136,46 @@ function checkReply(states, requestId) {
   assert.equal(result.context.usedTokens, INPUT_TOKENS);
   assert.ok(result.context.limitTokens > INPUT_TOKENS);
   return result.context;
+}
+
+/** 给模拟服务的连接事件加上限，失败时报告具体等候步骤。 */
+function waitForFixture(result, timeoutMs, failure) {
+  return Promise.race([
+    result,
+    setTimeout(timeoutMs, undefined, { ref: false }).then(() => assert.fail(failure)),
+  ]);
+}
+
+async function checkCancellation(conversation, fixture) {
+  const requestId = 'stop';
+  const queued = Promise.withResolvers();
+  const states = [];
+  const publish = () => {
+    const state = conversation.snapshot;
+    states.push(state);
+    if (state.submission?.id === requestId && state.submission.accepted) queued.resolve();
+  };
+  const pending = conversation.submit(requestId, CANCEL_PROMPT, publish);
+  await waitForFixture(Promise.race([
+    Promise.all([fixture.stalled, queued.promise]),
+    pending.then(() => assert.fail('模拟的长轮次未进入生成阶段。')),
+  ]), 50_000, '未收到长轮次的入队回执或模型请求。');
+
+  conversation.cancel(requestId, publish);
+  assert.equal(conversation.snapshot.stopping, true);
+  await waitForFixture(pending, 20_500, '停止工作进程超时。');
+  await waitForFixture(fixture.stalledClosed, 2_000, '模拟模型的响应连接未关闭。');
+  assert.equal(conversation.snapshot.status, 'idle', conversation.snapshot.error);
+  assert.equal(conversation.snapshot.stopped, true);
+  assert.equal(conversation.snapshot.error, undefined);
+  assert.deepEqual(conversation.snapshot.submission, { id: requestId, accepted: true });
+  assert.equal(conversation.snapshot.messages.at(-1).content, CANCEL_PROMPT);
+
+  checkReply(await submit(conversation, 'resumed', RESUME_PROMPT), 'resumed');
+  const resumed = fixture.requests.at(-1);
+  assert.ok(messageHasText(resumed, 'user', REPLACED_KEY_PROMPT), '停止后应继续同一个 SDK 会话。');
+  assert.ok(messageHasText(resumed, 'user', CANCEL_PROMPT), '已入队的消息应保留在 SDK 历史中。');
+  assert.ok(messageHasText(resumed, 'user', RESUME_PROMPT));
 }
 
 const extensionPath = fileURLToPath(new URL('..', import.meta.url));
@@ -231,7 +287,9 @@ try {
   assert.ok(!messageHasText(fixture.requests[5], 'user', SAVED_KEY_PROMPT), '替换后不应发送先前密钥下的会话历史。');
   assert.ok(conversation.snapshot.messages.some(({ content }) => content === SAVED_KEY_PROMPT), '侧栏仍应保留已显示的消息。');
 
-  assert.deepEqual(fixture.requests.map(({ model }) => model), [FLASH, FLASH, PRO, PRO, PRO, PRO]);
+  await checkCancellation(conversation, fixture);
+
+  assert.deepEqual(fixture.requests.map(({ model }) => model), [FLASH, FLASH, PRO, PRO, PRO, PRO, PRO, PRO]);
   for (const [index, body] of fixture.requests.entries()) {
     const request = `第 ${index + 1} 次回环请求（${body.model}）`;
     assert.ok(typeof body.system === 'string' && body.system.startsWith(HARNESS_IDENTITY),
@@ -248,7 +306,7 @@ try {
   }
   console.log(
     `Harness SDK 回环测试通过：${fixture.requests.length} 次模拟模型请求，输入用量 ${first.usedTokens} token，`
-      + `上下文上限 ${first.limitTokens}。`,
+      + `上下文上限 ${first.limitTokens}，停止后关闭连接并继续原会话。`,
   );
 } finally {
   try {
