@@ -1,15 +1,15 @@
 import { useRef, type FormEvent, type KeyboardEvent } from "react";
-import { ArrowUp, CircleAlert, Cpu, FileText, LoaderCircle, Paperclip, Shield, Square, X } from "lucide-react";
+import { ArrowUp, CircleAlert, LoaderCircle, Paperclip, Shield, Square } from "lucide-react";
 import {
+  HARNESS_CHAT_MODELS,
   MAX_PROMPT_LENGTH,
   PERMISSION_MODES,
-  chatModels,
-  type ChatAttachment,
-  type ChatModelId,
   type PermissionMode,
 } from "../../../shared/protocol/chat.ts";
+import { ChatAttachmentList } from "./ChatAttachmentList.tsx";
+import { ChatModelControls } from "./ChatModelControls.tsx";
 import { ChoiceMenu, type MenuOption } from "./ChoiceMenu.tsx";
-import { ContextUsageMeter, formatTokenCount } from "./ContextUsageMeter.tsx";
+import { ContextUsageMeter } from "./ContextUsageMeter.tsx";
 import type { useChat } from "./useChat.ts";
 import "./composer.css";
 
@@ -36,12 +36,9 @@ interface ChatComposerProps {
 export function ChatComposer({ chat }: ChatComposerProps) {
   const composing = useRef(false);
   const runtime = chat.runtime;
-  const modelOptions: readonly MenuOption<ChatModelId>[] = runtime ? chatModels(runtime).map((model) => ({
-    value: model.id,
-    label: model.label,
-    shortLabel: model.label.replace(/^DeepSeek /i, ""),
-    description: "contextLimit" in model ? `演示容量 ${formatTokenCount(model.contextLimit)} tokens` : undefined,
-  })) : [];
+  const catalogLimit = runtime === "harness"
+    ? HARNESS_CHAT_MODELS.find((model) => model.id === chat.modelId)?.contextLimit
+    : undefined;
   const permissionOptions = PERMISSION_MODES.map((mode) => ({
     value: mode,
     ...PERMISSION_COPY[mode],
@@ -89,11 +86,9 @@ export function ChatComposer({ chat }: ChatComposerProps) {
           <Paperclip aria-hidden="true" size={14} />
           引用文件
         </button>
-        <ContextUsageMeter context={chat.context} />
+        <ContextUsageMeter catalogLimit={catalogLimit} context={chat.context} />
       </div>
-      {chat.attachments.length > 0 && (
-        <AttachmentList disabled={!chat.canConfigure} files={chat.attachments} remove={chat.removeFile} />
-      )}
+      <ChatAttachmentList disabled={!chat.canConfigure} files={chat.attachments} open={chat.openAttachment} remove={chat.removeFile} />
       <div className="chat-composer__input">
         <label className="chat__sr-only" htmlFor="chat-prompt">消息</label>
         <textarea
@@ -110,14 +105,7 @@ export function ChatComposer({ chat }: ChatComposerProps) {
         />
         <div className="chat-composer__controls">
           <div className="chat-composer__options">
-            <ChoiceMenu
-              disabled={!chat.canConfigure}
-              icon={Cpu}
-              label="选择模型"
-              onChange={chat.setModel}
-              options={modelOptions}
-              value={chat.modelId}
-            />
+            <ChatModelControls chat={chat} />
             <ChoiceMenu
               align="right"
               disabled={!chat.canConfigure}
@@ -146,33 +134,3 @@ export function ChatComposer({ chat }: ChatComposerProps) {
     </form>
   );
 }
-interface AttachmentListProps {
-  readonly files: readonly ChatAttachment[];
-  readonly disabled: boolean;
-  readonly remove: (fileId: string) => void;
-}
-
-/** 文件名用于浏览，悬停查看完整路径，移除由宿主更新快照后生效。 */
-function AttachmentList({ files, disabled, remove }: AttachmentListProps) {
-  return (
-    <ul aria-label="引用的文件" className="chat-composer__files">
-      {files.map((file) => (
-        <li className="chat-chip" key={file.id} title={file.path}>
-          <FileText aria-hidden="true" size={13} />
-          <span className="chat-chip__text">{file.name}</span>
-          <button
-            aria-label={`移除 ${file.name}`}
-            className="chat-icon-button chat-chip__remove"
-            disabled={disabled}
-            onClick={() => remove(file.id)}
-            title={`移除 ${file.name}`}
-            type="button"
-          >
-            <X aria-hidden="true" size={12} />
-          </button>
-        </li>
-      ))}
-    </ul>
-  );
-}
-

@@ -88,3 +88,24 @@ test('复制回退保持代码原样，只接受限长文本', () => {
   assert.equal(readChatRequest({ type: 'copyCode', text: [] }), undefined);
   assert.equal(readChatRequest({ type: 'copyCode', text: ' '.repeat(MAX_CLIPBOARD_TEXT_LENGTH + 1) }), undefined);
 });
+
+test('编辑器快捷操作只接受预定义行为，附件定位仅接受 ID', () => {
+  assert.deepEqual(
+    readChatRequest({ type: 'prepareEditorContext', action: 'reviewFile', uri: '/other' }),
+    { type: 'prepareEditorContext', action: 'reviewFile' },
+  );
+  assert.equal(readChatRequest({ type: 'prepareEditorContext', action: 'runCommand' }), undefined);
+  assert.deepEqual(
+    readChatRequest({ type: 'openAttachment', fileId: 'file-id', path: '/other' }),
+    { type: 'openAttachment', fileId: 'file-id' },
+  );
+  assert.equal(readChatRequest({ type: 'openAttachment', fileId: '../other.ts' }), undefined);
+});
+
+test('推理强度请求只接受 SDK 的四个档位', () => {
+  for (const effort of ['off', 'low', 'high', 'max']) {
+    const request = { type: 'setReasoningEffort', effort };
+    assert.deepEqual(readChatRequest(request), request);
+  }
+  assert.equal(readChatRequest({ type: 'setReasoningEffort', effort: 'medium' }), undefined);
+});

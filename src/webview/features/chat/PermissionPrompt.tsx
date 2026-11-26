@@ -19,7 +19,12 @@ export function PermissionPrompt({ authorization, decide, sendToModel }: Permiss
         {sendToModel ? "允许本次读取并向所选模型发送以下文件的文本？" : "允许本次读取以下文件？"}
       </h2>
       <ul className="permission-prompt__files">
-        {authorization.files.map((file) => <li key={file.id}>{file.path}</li>)}
+        {authorization.files.map((file) => (
+          <li key={file.id}>
+            {file.detail ?? file.path}
+            {file.unsaved && <span>（未保存的编辑器内容）</span>}
+          </li>
+        ))}
       </ul>
       <div className="permission-prompt__actions">
         <button className="permission-prompt__button" onClick={() => decide(false)} type="button">

@@ -1,0 +1,30 @@
+.editor-context-actions {
+  display: grid;
+  width: min(100%, 370px);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 108px), 1fr));
+  gap: 5px;
+}
+
+.chat .editor-context-actions__button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 29px;
+  gap: 5px;
+  padding: 3px 5px;
+  border: 1px solid var(--dsh-border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--dsh-fg);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.editor-context-actions__button svg {
+  flex: 0 0 auto;
+}
+
+.editor-context-actions__button:enabled:hover {
+  background: var(--dsh-hover);
+}

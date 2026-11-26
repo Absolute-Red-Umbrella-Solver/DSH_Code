@@ -1,8 +1,10 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
-import { FileText, FlaskConical, KeyRound, Plug, SquarePen, Terminal, UserRound } from "lucide-react";
+import { Fragment, useEffect, useLayoutEffect, useRef } from "react";
+import { FlaskConical, KeyRound, Plug, SquarePen, Terminal, UserRound } from "lucide-react";
 import type { ChatMessage } from "../../../shared/protocol/chat.ts";
 import { postToHost } from "../../platform/vscode.ts";
+import { ChatAttachmentList } from "./ChatAttachmentList.tsx";
 import { ChatComposer } from "./ChatComposer.tsx";
+import { EditorContextActions } from "./EditorContextActions.tsx";
 import { MessageMarkdown, type MessageMarkdownActions } from "./MessageMarkdown.tsx";
 import { PermissionPrompt } from "./PermissionPrompt.tsx";
 import { useChat } from "./useChat.ts";
@@ -43,7 +45,7 @@ export function ChatView() {
     if (history && followHistory.current) {
       history.scrollTop = history.scrollHeight;
     }
-  }, [chat.messages.length]);
+  }, [chat.messages.length, chat.contextResetAt]);
 
   /** 保留向上翻阅时的滚动位置，回到底部后继续跟随新消息。 */
   function rememberScrollPosition(): void {
@@ -106,10 +108,22 @@ export function ChatView() {
           <div className="chat__empty">
             <div aria-hidden="true" className="chat__brand-mark"><Terminal size={30} strokeWidth={1.7} /></div>
             <h1>DSH Code</h1>
+            {chat.runtime && (
+              <EditorContextActions
+                disabled={!chat.canConfigure || Boolean(chat.draft.trim())}
+                onSelect={chat.prepareEditorContext}
+              />
+            )}
           </div>
         ) : (
           <ol className="chat__messages">
-            {chat.messages.map((message, index) => <MessageEntry key={index} message={message} />)}
+            {chat.messages.map((message, index) => (
+              <Fragment key={index}>
+                {chat.contextResetAt === index && <ContextReset />}
+                <MessageEntry message={message} />
+              </Fragment>
+            ))}
+            {chat.contextResetAt === chat.messages.length && <ContextReset />}
           </ol>
         )}
       </div>
@@ -128,6 +142,10 @@ export function ChatView() {
   );
 }
 
+function ContextReset() {
+  return <li className="chat__context-reset">模型上下文已重置</li>;
+}
+
 /** 仅将模型回复渲染为 Markdown，用户消息和演示的文件摘录保留原样。 */
 function MessageEntry({ message }: { readonly message: ChatMessage }) {
   const user = message.role === "user";
@@ -142,16 +160,7 @@ function MessageEntry({ message }: { readonly message: ChatMessage }) {
       {user || message.demo
         ? <div className="chat__message-content">{message.content}</div>
         : <MessageMarkdown actions={messageActions} content={message.content} />}
-      {message.files && message.files.length > 0 && (
-        <ul aria-label="该消息引用的文件" className="chat__message-files">
-          {message.files.map((file) => (
-            <li className="chat-chip" key={file.id} title={file.path}>
-              <FileText aria-hidden="true" size={12} />
-              <span className="chat-chip__text">{file.name}</span>
-            </li>
-          ))}
-        </ul>
-      )}
+      {message.files && <ChatAttachmentList files={message.files} />}
     </li>
   );
 }

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {
+  DEFAULT_REASONING_EFFORT,
   MAX_CHAT_ATTACHMENTS,
+  REASONING_EFFORTS,
   chatModels,
   type ChatAttachment,
   type ChatModelId,
@@ -8,14 +10,17 @@ import {
   type ChatState,
   type ContextUsage,
   type PermissionMode,
+  type ReasoningEffort,
 } from '../../shared/protocol/chat.ts';
 import { WorkspaceChatFileError } from './readWorkspaceChatFile.ts';
+import type { ChatTranscript } from './sessionStore.ts';
 import type { ConversationFile } from './WorkspaceChatFiles.ts';
 
 /** 执行器收到已经校验的输入，以及宿主在授权后读取的 UTF-8 文本。 */
 export type PromptInput = {
   readonly prompt: string;
   readonly modelId: ChatModelId;
+  readonly reasoningEffort?: ReasoningEffort;
   readonly files: readonly { readonly path: string; readonly content: string }[];
 };
 
@@ -26,13 +31,13 @@ export type PromptResult =
 
 /**
  * @param accept 运行时确认入队后触发，宿主据此保存消息并清除对应草稿。
- * @param resetUsage 运行时改用新上下文时触发，避免继续展示旧会话的用量。
+ * @param resetUsage 清除旧用量。失去可续聊的上下文时，另外传入 true。
  * @param signal 用户要求停止本轮时中止，执行器须先回收资源再结算。
  */
 export type RunPrompt = (
   input: PromptInput,
   accept: () => void,
-  resetUsage: () => void,
+  resetUsage: (contextLost?: true) => void,
   signal: AbortSignal,
 ) => Promise<PromptResult>;
 
@@ -43,11 +48,16 @@ type Turn = {
   executorStarted: boolean;
 };
 type PublishState = () => void;
-type ConversationOptions = { runtime?: ChatRuntime; resetRuntimeSession?: () => void };
+type ConversationOptions = {
+  runtime?: ChatRuntime;
+  resetRuntimeSession?: () => void;
+  onTranscriptChanged?: (transcript: ChatTranscript | undefined) => void;
+};
 const UNKNOWN_CONTEXT: ContextUsage = { usedTokens: null, limitTokens: null, source: 'unavailable' };
 
-function initialState(runtime: ChatRuntime): ChatState {
-  const model = chatModels(runtime)[0];
+function initialState(runtime: ChatRuntime, modelId?: ChatModelId): ChatState {
+  const models = chatModels(runtime);
+  const model = models.find((option) => option.id === modelId) ?? models[0];
   return {
     runtime,
     messages: [],
@@ -55,7 +65,8 @@ function initialState(runtime: ChatRuntime): ChatState {
     attachments: [],
     permissionMode: 'ask',
     modelId: model.id,
-    context: 'contextLimit' in model
+    reasoningEffort: runtime === 'harness' ? DEFAULT_REASONING_EFFORT : undefined,
+    context: runtime === 'demo'
       ? { usedTokens: 0, limitTokens: model.contextLimit, source: 'estimate' }
       : UNKNOWN_CONTEXT,
   };
@@ -71,6 +82,7 @@ export class ChatConversation {
   private activeTurn: Turn | undefined;
   private readonly runPrompt: RunPrompt;
   private readonly resetRuntimeSession?: () => void;
+  private readonly onTranscriptChanged?: ConversationOptions['onTranscriptChanged'];
 
   /**
    * @param runPrompt 处理一轮已校验输入的执行器，由扩展入口注入。
@@ -79,6 +91,7 @@ export class ChatConversation {
   constructor(runPrompt: RunPrompt, options: ConversationOptions = {}) {
     this.runPrompt = runPrompt;
     this.resetRuntimeSession = options.resetRuntimeSession;
+    this.onTranscriptChanged = options.onTranscriptChanged;
     this.state = initialState(options.runtime ?? 'demo');
   }
 
@@ -91,17 +104,44 @@ export class ChatConversation {
     return this.activeTurn !== undefined;
   }
 
+  /** 只恢复已校验的记录和模型设置。附件读取及授权仍须在本窗口重新发起。 */
+  restore(transcript: ChatTranscript, contextLost = false): void {
+    if (this.busy || transcript.runtime !== this.state.runtime) return;
+    const { reasoningEffort, messages, contextResetAt } = transcript;
+    const initial = initialState(transcript.runtime, transcript.modelId);
+    this.files = [];
+    this.state = {
+      ...initial,
+      reasoningEffort: reasoningEffort ?? initial.reasoningEffort,
+      messages,
+      contextResetAt: contextLost && messages.length > 0 ? messages.length : contextResetAt,
+    };
+    if (contextLost) this.onTranscriptChanged?.(this.toPersisted());
+  }
+
+  /** 只导出可在重载后展示的字段，避免保存授权和草稿。 */
+  toPersisted(): ChatTranscript {
+    const { runtime, modelId, reasoningEffort, messages, contextResetAt } = this.state;
+    return { runtime, modelId, reasoningEffort, messages, contextResetAt };
+  }
+
   /** 演示保留累计用量。SDK 下次发送时使用新模型的独立上下文。 */
   setModel(modelId: ChatModelId): void {
     if (this.busy || this.state.modelId === modelId) return;
     const model = chatModels(this.state.runtime).find((option) => option.id === modelId);
     if (!model) return;
-    if ('contextLimit' in model) {
+    if (this.state.runtime === 'demo') {
       this.update({ modelId, context: { ...this.state.context, limitTokens: model.contextLimit } });
       return;
     }
     this.resetRuntimeSession?.();
-    this.update({ modelId, context: UNKNOWN_CONTEXT });
+    this.update({ modelId, ...this.resetModelContext(true) });
+  }
+
+  /** 推理档位随下一轮请求生效，同模型继续使用原 SDK 会话。 */
+  setReasoningEffort(effort: ReasoningEffort): void {
+    if (this.busy || this.state.runtime !== 'harness' || this.state.reasoningEffort === effort) return;
+    if (REASONING_EFFORTS.includes(effort)) this.update({ reasoningEffort: effort });
   }
 
   /** 设置后续轮次读取项目引用的权限，不改变进行中的授权。 */
@@ -110,15 +150,21 @@ export class ChatConversation {
   }
 
   /** 合并由宿主选中的文件。选择超出总上限时保留已有引用，便于重新选择。 */
-  addFiles(files: readonly ConversationFile[]): void {
-    if (this.busy) return;
+  addFiles(files: readonly ConversationFile[]): boolean {
+    if (this.busy) return false;
     const next = new Map(this.files.map((file) => [file.id, file]));
     for (const file of files) next.set(file.id, file);
     if (next.size > MAX_CHAT_ATTACHMENTS) {
       this.reportFileError(`会话最多可引用 ${MAX_CHAT_ATTACHMENTS} 个文件。`);
-      return;
+      return false;
     }
     this.replaceFiles([...next.values()]);
+    return true;
+  }
+
+  /** 仅通过当前宿主已登记的 ID 打开附件，不能让界面指定实际路径。 */
+  async openAttachment(fileId: string): Promise<void> {
+    await this.files.find((file) => file.id === fileId)?.open?.();
   }
 
   /** 移除草稿区的一个引用，历史消息中的文件标签保持原样。 */
@@ -132,6 +178,7 @@ export class ChatConversation {
     this.files = [];
     this.resetRuntimeSession?.();
     this.state = initialState(this.state.runtime);
+    this.onTranscriptChanged?.(undefined);
     return true;
   }
 
@@ -216,7 +263,10 @@ export class ChatConversation {
     if (this.activeTurn !== turn) return;
     let files: PromptInput['files'];
     try {
-      files = await Promise.all(this.files.map(async (file) => ({ path: file.path, content: await file.read() })));
+      files = await Promise.all(this.files.map(async (file) => ({
+        path: file.detail ?? file.path,
+        content: await file.read(),
+      })));
     } catch (error) {
       if (this.activeTurn !== turn) return;
       const reason = error instanceof WorkspaceChatFileError ? error.message : '无法读取引用文件。';
@@ -236,9 +286,12 @@ export class ChatConversation {
     };
     if (this.state.runtime === 'demo') accept();
 
-    const result = await this.execute({ prompt: turn.prompt, modelId: this.state.modelId, files }, accept, () => {
-      if (this.activeTurn !== turn || this.state.runtime !== 'harness' || this.state.context === UNKNOWN_CONTEXT) return;
-      this.update({ context: UNKNOWN_CONTEXT });
+    const { modelId, reasoningEffort } = this.state;
+    const input: PromptInput = { prompt: turn.prompt, modelId, files, ...(reasoningEffort && { reasoningEffort }) };
+    const result = await this.execute(input, accept, (contextLost) => {
+      if (this.activeTurn !== turn || this.state.runtime !== 'harness') return;
+      if (!contextLost && this.state.context === UNKNOWN_CONTEXT) return;
+      this.update(this.resetModelContext(contextLost === true));
       publish();
     }, signal);
     if (result.ok && !signal.aborted) accept();
@@ -280,7 +333,7 @@ export class ChatConversation {
 
   /** 将执行器的意外异常统一转换为可展示的失败结果，避免泄露运行时异常细节。 */
   private async execute(
-    input: PromptInput, accept: () => void, resetUsage: () => void, signal: AbortSignal,
+    input: PromptInput, accept: () => void, resetUsage: Parameters<RunPrompt>[2], signal: AbortSignal,
   ): Promise<PromptResult> {
     try {
       return await this.runPrompt(input, accept, resetUsage, signal);
@@ -317,8 +370,16 @@ export class ChatConversation {
 
   private replaceFiles(files: readonly ConversationFile[]): void {
     this.files = files;
-    const attachments: ChatAttachment[] = files.map(({ id, name, path }) => ({ id, name, path }));
+    const attachments: ChatAttachment[] = files.map(({ id, name, path, kind, detail, unsaved }) => ({
+      id, name, path,
+      ...(kind && { kind }), ...(detail && { detail }), ...(unsaved && { unsaved }),
+    }));
     this.update({ attachments, status: 'idle', error: undefined });
+  }
+
+  private resetModelContext(contextLost: boolean): Partial<ChatState> {
+    const count = this.state.messages.length;
+    return contextLost && count > 0 ? { context: UNKNOWN_CONTEXT, contextResetAt: count } : { context: UNKNOWN_CONTEXT };
   }
 
   /** 按 UTF-8 每 4 字节估算 1 token，只用于本地演示，不代表模型实际分词。 */
@@ -330,5 +391,8 @@ export class ChatConversation {
 
   private update(patch: Partial<ChatState>): void {
     this.state = { ...this.state, ...patch };
+    if ('messages' in patch || 'modelId' in patch || 'reasoningEffort' in patch || 'contextResetAt' in patch) {
+      this.onTranscriptChanged?.(this.toPersisted());
+    }
   }
 }

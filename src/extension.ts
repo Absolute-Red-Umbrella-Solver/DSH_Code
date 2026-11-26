@@ -1,71 +1,109 @@
 import * as vscode from 'vscode';
+import type { ChatRuntime } from './shared/protocol/chat.ts';
 import { ChatConversation } from './extension/chat/ChatConversation.ts';
 import { runDemoPrompt } from './extension/chat/runDemoPrompt.ts';
+import { ChatSessionStore } from './extension/chat/sessionStore.ts';
 import { HarnessConversationRunner } from './extension/harness/HarnessConversationRunner.ts';
 import { configureHarnessApiKey, removeSavedHarnessApiKey } from './extension/harness/harnessApiKeyPrompt.ts';
 import { readHarnessWorkerEnvironment } from './extension/harness/harnessCredentials.ts';
 import { readHarnessLaunch } from './extension/harness/readHarnessLaunch.ts';
 import { ChatViewProvider } from './extension/webview/ChatViewProvider.ts';
 
-let runner: HarnessConversationRunner | undefined;
+let disposeSession: (() => Promise<void>) | undefined;
 
 /**
  * 组装 SDK 会话或显式选用的本地演示，并向 VS Code 注册辅助侧栏。
  * @param context VS Code 提供的扩展上下文，负责定位资源并回收视图注册。
  */
-export function activate(context: vscode.ExtensionContext): void {
-  const conversation = createConversation(context);
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  const settings = vscode.workspace.getConfiguration('dshCode');
+  const runtime: ChatRuntime = settings.inspect<string>('runtime')?.globalValue === 'demo' ? 'demo' : 'harness';
+  const storagePath = localStoragePath(context);
+  const runner = runtime === 'harness' ? createHarnessRunner(context, storagePath) : undefined;
+  const store = storagePath ? new ChatSessionStore(storagePath, runtime, () => {
+    void vscode.window.showWarningMessage('无法保存本地聊天记录，请检查 VS Code 数据目录。');
+  }) : undefined;
+  const conversation = new ChatConversation(runner?.run ?? runDemoPrompt, {
+    runtime,
+    resetRuntimeSession: runner ? () => runner.resetSession() : undefined,
+    onTranscriptChanged: (transcript) =>
+      store?.save(transcript && { ...transcript, runtimeSession: runner?.resumableSession }),
+  });
+  await restoreConversation(conversation, store, runner);
+  disposeSession = async () => {
+    await runner?.dispose();
+    // 写入失败由存储回调提示，避免重载被存储错误卡住。
+    await store?.flush().catch(() => undefined);
+  };
+
   const assetsRoot = vscode.Uri.joinPath(context.extensionUri, 'dist', 'webview');
-  const configureApiKey = conversation.snapshot.runtime === 'harness'
+  const configureApiKey = runner
     ? () => configureHarnessApiKey(context.secrets)
     : undefined;
+  const provider = new ChatViewProvider(assetsRoot, conversation, configureApiKey);
+  const attach = async (source: Parameters<typeof provider.attachEditorContext>[0], uri?: vscode.Uri) => {
+    if (await provider.attachEditorContext(source, uri)) await vscode.commands.executeCommand('dshCode.chat.focus');
+  };
+
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
       'dshCode.chat',
-      new ChatViewProvider(assetsRoot, conversation, configureApiKey),
+      provider,
       // 切换视图时保留当前草稿和等待用户确认的交互。
       { webviewOptions: { retainContextWhenHidden: true } },
     ),
     vscode.commands.registerCommand('dshCode.clearApiKey', () => removeSavedHarnessApiKey(context.secrets)),
+    vscode.commands.registerCommand('dshCode.attachSelection', () => attach('selection')),
+    vscode.commands.registerCommand('dshCode.attachActiveFile', () => attach('activeFile')),
+    vscode.commands.registerCommand('dshCode.attachExplorerFile', (uri?: vscode.Uri) => attach('explorerFile', uri)),
   );
 }
 
-/** 扩展退出时先通知工作进程关闭 SDK，再结束当前会话。 */
+/** 扩展退出时先回收 SDK，再将待保存的聊天记录写入磁盘。 */
 export async function deactivate(): Promise<void> {
-  await runner?.dispose();
-  runner = undefined;
+  await disposeSession?.();
+  disposeSession = undefined;
 }
 
-function createConversation(context: vscode.ExtensionContext): ChatConversation {
-  const settings = vscode.workspace.getConfiguration('dshCode');
-  if (settings.inspect<string>('runtime')?.globalValue === 'demo') {
-    return new ChatConversation(runDemoPrompt);
+/** 先恢复界面记录，再决定是否允许 SDK 续用保存的标识。 */
+async function restoreConversation(
+  conversation: ChatConversation, store?: ChatSessionStore, runner?: HarnessConversationRunner,
+): Promise<void> {
+  try {
+    const saved = await store?.load();
+    if (!saved) return;
+    const adopted = saved.runtimeSession ? await runner?.adoptSession(saved.runtimeSession) : undefined;
+    conversation.restore(saved, saved.runtimeSession !== undefined && adopted !== true);
+  } catch {
+    void vscode.window.showWarningMessage('无法恢复本地聊天记录，将打开空白对话。');
   }
+}
 
-  const sdkRunner = new HarnessConversationRunner(() => {
+function localStoragePath(context: vscode.ExtensionContext): string | undefined {
+  if (vscode.env.uiKind !== vscode.UIKind.Desktop || vscode.env.remoteName) return;
+  const storage = context.storageUri ?? context.globalStorageUri;
+  if (!storage.authority && (storage.scheme === 'file' || storage.scheme === 'vscode-userdata')) return storage.fsPath;
+}
+
+function createHarnessRunner(
+  context: vscode.ExtensionContext, storagePath?: string,
+): HarnessConversationRunner {
+  return new HarnessConversationRunner(() => {
     if (vscode.env.uiKind !== vscode.UIKind.Desktop || vscode.env.remoteName) {
       throw new Error('Harness SDK 目前仅支持本地桌面版 VS Code。');
     }
     if (!vscode.workspace.isTrusted) {
       throw new Error('请先信任当前工作区，再使用 Harness SDK。');
     }
-    const storage = context.storageUri ?? context.globalStorageUri;
-    if (storage.scheme !== 'file' && storage.scheme !== 'vscode-userdata') {
-      throw new Error('Harness SDK 需要本地 VS Code 数据存储目录。');
-    }
+    if (!storagePath) throw new Error('Harness SDK 需要本地 VS Code 数据存储目录。');
 
     const userSettings = vscode.workspace.getConfiguration('dshCode');
     return readHarnessLaunch({
       extensionPath: context.extensionUri.fsPath,
-      storagePath: storage.fsPath,
+      storagePath,
       // 仅信任用户级设置，仓库不能通过 .vscode/settings.json 选择可执行文件。
       nodeExecutable: userSettings.inspect<string>('harness.nodeExecutable')?.globalValue,
       cliEntry: userSettings.inspect<string>('harness.cliEntry')?.globalValue,
     });
   }, () => readHarnessWorkerEnvironment(context.secrets));
-  runner = sdkRunner;
-  return new ChatConversation(sdkRunner.run, {
-    runtime: 'harness',
-    resetRuntimeSession: () => sdkRunner.resetSession(),
-  });
 }

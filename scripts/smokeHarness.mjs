@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -26,6 +27,8 @@ const SAVED_KEY_PROMPT = 'DSH Code SDK smoke saved key';
 const REPLACED_KEY_PROMPT = 'DSH Code SDK smoke replaced key';
 const CANCEL_PROMPT = 'DSH Code SDK smoke cancel';
 const RESUME_PROMPT = 'DSH Code SDK smoke after cancellation';
+const RESTORED_PROMPT = 'DSH Code SDK smoke restored host';
+const REBUILT_PROMPT = 'DSH Code SDK smoke missing session';
 const PARTIAL_REPLY = 'partial-reply-to-omit';
 const INPUT_TOKENS = 3 + 11 + 2;
 
@@ -124,7 +127,7 @@ function assertAcknowledged(states, requestId) {
   assert.equal(acks.length, 1, '运行中应先收到唯一的本轮入队回执。');
 }
 
-function checkReply(states, requestId) {
+function checkReply(states, requestId, contextLimit = 1_048_576) {
   const result = states.at(-1);
   assert.equal(result.status, 'idle', result.error);
   assertAcknowledged(states, requestId);
@@ -134,8 +137,14 @@ function checkReply(states, requestId) {
   assert.equal(message.demo, undefined);
   assert.equal(result.context.source, 'reported');
   assert.equal(result.context.usedTokens, INPUT_TOKENS);
-  assert.ok(result.context.limitTokens > INPUT_TOKENS);
+  assert.equal(result.context.limitTokens, contextLimit);
   return result.context;
+}
+
+function assertReasoning(body, effort) {
+  assert.deepEqual(body.thinking, { type: effort === 'off' ? 'disabled' : 'enabled' });
+  if (effort === 'off') assert.ok(!Object.hasOwn(body, 'output_config'));
+  else assert.deepEqual(body.output_config, { effort });
 }
 
 /** 给模拟服务的连接事件加上限，失败时报告具体等候步骤。 */
@@ -178,6 +187,29 @@ async function checkCancellation(conversation, fixture) {
   assert.ok(messageHasText(resumed, 'user', RESUME_PROMPT));
 }
 
+/** 在新的宿主执行器内验证有效绑定续聊和确定缺失后的单次回退。 */
+async function checkRestoredSession(binding, prompt, expectHistory) {
+  const restoredRunner = createRunner();
+  try {
+    const restored = new ChatConversation(restoredRunner.run, { runtime: 'harness' });
+    restored.setModel(PRO);
+    restored.setReasoningEffort('low');
+    assert.equal(await restoredRunner.adoptSession(binding), true);
+    const before = fixture.requests.length;
+    const states = await submit(restored, 'after-restore', prompt);
+    // 恢复相同模型时 SDK 不重发窗口事件，Webview 使用模型目录补全显示。
+    checkReply(states, 'after-restore', expectHistory ? null : 1_048_576);
+    assert.equal(fixture.requests.length, before + 1);
+    assert.equal(restoredRunner.resumableSession.sessionId === binding.sessionId, expectHistory);
+    const body = fixture.requests.at(-1);
+    assertReasoning(body, 'low');
+    assert.ok(messageHasText(body, 'user', prompt));
+    assert.equal(messageHasText(body, 'user', RESUME_PROMPT), expectHistory);
+  } finally {
+    await restoredRunner.dispose();
+  }
+}
+
 const extensionPath = fileURLToPath(new URL('..', import.meta.url));
 // 保留仅含测试数据的独立目录，避免 Windows 递归删除时误跟随运行时的目录联接。
 const storagePath = await mkdtemp(join(extensionPath, 'dist', '_harness-smoke-'));
@@ -194,12 +226,15 @@ const secrets = {
   get: async (name) => savedValues.get(name),
   store: async (name, value) => { savedValues.set(name, value); },
 };
-const runner = new HarnessConversationRunner(async () => launch, async () => {
-  const env = await readHarnessWorkerEnvironment(secrets);
-  assert.equal(env.DEEPSEEK_BASE_URL, savedValues.size ? undefined : fixture.baseURL);
-  // 已保存密钥在实际扩展中只走官方端点；回环测试才将其显式指向模拟服务。
-  return { ...env, DEEPSEEK_BASE_URL: fixture.baseURL };
-});
+function createRunner() {
+  return new HarnessConversationRunner(async () => launch, async () => {
+    const env = await readHarnessWorkerEnvironment(secrets);
+    assert.equal(env.DEEPSEEK_BASE_URL, savedValues.size ? undefined : fixture.baseURL);
+    // 已保存密钥在实际扩展中只走官方端点；回环测试才将其显式指向模拟服务。
+    return { ...env, DEEPSEEK_BASE_URL: fixture.baseURL };
+  });
+}
+const runner = createRunner();
 const conversation = new ChatConversation(runner.run, {
   runtime: 'harness',
   resetRuntimeSession: () => runner.resetSession(),
@@ -214,6 +249,7 @@ process.env.DEEPSEEK_BASE_URL = fixture.baseURL;
 delete process.env.DEEPSEEK_API_KEY;
 try {
   assert.equal(conversation.snapshot.modelId, FLASH);
+  assert.equal(conversation.snapshot.reasoningEffort, 'high');
   await submit(conversation, 'missing-key', FIRST_PROMPT);
   const unauthenticated = conversation.snapshot;
   assert.deepEqual(unauthenticated.submission, { id: 'missing-key', accepted: false });
@@ -224,6 +260,7 @@ try {
   process.env.DEEPSEEK_API_KEY = MOCK_KEY;
   const first = checkReply(await submit(conversation, 'first', FIRST_PROMPT), 'first');
   assert.equal(fixture.requests.length, 1);
+  assertReasoning(fixture.requests[0], 'high');
   assert.ok(messageHasText(fixture.requests[0], 'user', FIRST_PROMPT), '斜杠开头的输入仍应作为普通消息发送。');
 
   const reference = { path: 'example.txt', content: 'Synthetic "quoted" reference\nSecond line' };
@@ -237,6 +274,7 @@ try {
       return reference.content;
     },
   }]);
+  conversation.setReasoningEffort('low');
   const pending = await submit(conversation, 'follow-up', NEXT_PROMPT);
   assert.equal(pending.at(-1).status, 'awaitingPermission');
   assert.equal(fileReads, 0);
@@ -247,6 +285,7 @@ try {
   assert.deepEqual(checkReply(authorized, 'follow-up'), first);
   assert.equal(fileReads, 1);
   assert.equal(fixture.requests.length, 2);
+  assertReasoning(fixture.requests[1], 'low');
   assert.ok(messageHasText(fixture.requests[1], 'user', FIRST_PROMPT));
   assert.ok(messageHasText(fixture.requests[1], 'assistant', MOCK_REPLY));
   assert.ok(matchMessageText(fixture.requests[1], 'user',
@@ -254,9 +293,11 @@ try {
 
   conversation.removeFile('smoke-file');
   conversation.setModel(PRO);
+  conversation.setReasoningEffort('off');
   assert.equal(conversation.snapshot.context.source, 'unavailable');
   const switched = checkReply(await submit(conversation, 'switched', SWITCH_PROMPT), 'switched');
   assert.equal(fixture.requests.length, 3);
+  assertReasoning(fixture.requests[2], 'off');
   assert.ok(!messageHasText(fixture.requests[2], 'user', FIRST_PROMPT));
   assert.ok(messageHasText(fixture.requests[2], 'user', SWITCH_PROMPT));
 
@@ -271,8 +312,10 @@ try {
 
   assert.equal(await storeHarnessApiKey(secrets, ` \t${MOCK_SAVED_KEY}\r\n`), true);
   fixture.rotateKey(MOCK_SAVED_KEY);
+  conversation.setReasoningEffort('max');
   checkReply(await submit(conversation, 'saved-key', SAVED_KEY_PROMPT), 'saved-key');
   assert.equal(fixture.requests.length, 5);
+  assertReasoning(fixture.requests[4], 'max');
   assert.ok(messageHasText(fixture.requests[4], 'user', SAVED_KEY_PROMPT));
   assert.ok(!messageHasText(fixture.requests[4], 'user', SWITCH_PROMPT), '切换密钥后不应复用旧会话历史。');
 
@@ -289,7 +332,12 @@ try {
 
   await checkCancellation(conversation, fixture);
 
-  assert.deepEqual(fixture.requests.map(({ model }) => model), [FLASH, FLASH, PRO, PRO, PRO, PRO, PRO, PRO]);
+  const binding = runner.resumableSession;
+  assert.ok(binding);
+  await checkRestoredSession(binding, RESTORED_PROMPT, true);
+  await checkRestoredSession({ ...binding, sessionId: `session-${randomUUID().replaceAll('-', '')}` }, REBUILT_PROMPT, false);
+
+  assert.deepEqual(fixture.requests.map(({ model }) => model), [FLASH, FLASH, PRO, PRO, PRO, PRO, PRO, PRO, PRO, PRO]);
   for (const [index, body] of fixture.requests.entries()) {
     const request = `第 ${index + 1} 次回环请求（${body.model}）`;
     assert.ok(typeof body.system === 'string' && body.system.startsWith(HARNESS_IDENTITY),
@@ -306,7 +354,7 @@ try {
   }
   console.log(
     `Harness SDK 回环测试通过：${fixture.requests.length} 次模拟模型请求，输入用量 ${first.usedTokens} token，`
-      + `上下文上限 ${first.limitTokens}，停止后关闭连接并继续原会话。`,
+      + `上下文上限 ${first.limitTokens}。已验证四档推理、停止、恢复会话及缺失回退。`,
   );
 } finally {
   try {

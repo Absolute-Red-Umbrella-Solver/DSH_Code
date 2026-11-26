@@ -7,7 +7,7 @@ const TURN_TIMEOUT_MS = 180_000;
 const SHUTDOWN_GRACE_MS = 20_000;
 const CANCELLED = 'Harness 工作进程已取消。';
 const SHUTDOWN_UNCONFIRMED = '停止时未能确认 Harness 子进程已退出。';
-type WorkerTurn = Pick<HarnessWorkerRequest, 'modelId' | 'prompt' | 'sessionId'>;
+type WorkerTurn = Pick<HarnessWorkerRequest, 'modelId' | 'reasoningEffort' | 'prompt' | 'sessionId'>;
 type WorkerOptions = {
   readonly env?: NodeJS.ProcessEnv;
   readonly onAccepted: (sessionId: string) => void;

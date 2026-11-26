@@ -1,0 +1,23 @@
+.chat .chat-chip__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+}
+
+.chat-chip__open:enabled:hover .chat-chip__text {
+  color: var(--dsh-accent);
+  text-decoration: underline;
+}
+
+.chat-chip__unsaved {
+  flex: 0 0 auto;
+  color: var(--vscode-editorWarning-foreground, #92600e);
+  white-space: nowrap;
+}

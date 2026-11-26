@@ -1,10 +1,17 @@
-import type { Uri, WebviewView, WebviewViewProvider } from 'vscode';
-import type { HostToWebviewMessage } from '../../shared/protocol/chat.ts';
+import { window, type Uri, type WebviewView, type WebviewViewProvider } from 'vscode';
+import type { EditorContextAction, HostToWebviewMessage } from '../../shared/protocol/chat.ts';
 import type { ChatConversation } from '../chat/ChatConversation.ts';
+import { createEditorChatFile } from '../chat/EditorChatContext.ts';
 import { pickWorkspaceChatFiles, WorkspaceChatFileError } from '../chat/WorkspaceChatFiles.ts';
 import { copyChatCode, openChatExternalLink, openChatWorkspaceFile } from './chatMessageActions.ts';
 import { readChatRequest } from './readChatRequest.ts';
 import { renderChatPage } from './renderChatPage.ts';
+
+const EDITOR_DRAFTS = {
+  explainSelection: { source: 'selection', prompt: '请解释引用的代码选区。' },
+  reviewFile: { source: 'activeFile', prompt: '请审阅引用的文件，指出值得修正的问题。' },
+  suggestSelection: { source: 'selection', prompt: '请为引用的代码选区给出修复建议。' },
+} as const satisfies Record<EditorContextAction, { source: 'selection' | 'activeFile'; prompt: string }>;
 
 /** 负责聊天 Webview 的装载、消息路由和视图生命周期。会话状态由 ChatConversation 持有。 */
 export class ChatViewProvider implements WebviewViewProvider {
@@ -51,6 +58,37 @@ export class ChatViewProvider implements WebviewViewProvider {
     view.webview.html = renderChatPage(view.webview, this.assetsRoot);
   }
 
+  /** 从原生命令或快捷操作登记一个文件，丢弃属于旧会话的异步结果。 */
+  async attachEditorContext(
+    source: Parameters<typeof createEditorChatFile>[0], uri?: Uri, draft?: string,
+  ): Promise<boolean> {
+    if (this.conversation.busy) {
+      if (!draft) void window.showWarningMessage('当前对话正在处理消息。');
+      return false;
+    }
+
+    const version = this.sessionVersion;
+    try {
+      const file = await createEditorChatFile(source, uri);
+      if (version !== this.sessionVersion || this.conversation.busy) return false;
+      const added = this.conversation.addFiles([file]);
+      this.publishState();
+      if (added && draft) this.post({ type: 'editorDraft', prompt: draft });
+      if (!added && !draft && this.conversation.snapshot.error) {
+        void window.showWarningMessage(this.conversation.snapshot.error);
+      }
+      return added;
+    } catch (error) {
+      if (version === this.sessionVersion && !this.conversation.busy) {
+        const reason = error instanceof WorkspaceChatFileError ? error.message : '无法引用编辑器内容。';
+        this.conversation.reportFileError(reason);
+        this.publishState();
+        if (!draft) void window.showWarningMessage(reason);
+      }
+      return false;
+    }
+  }
+
   /** 将已校验的请求路由给宿主会话。未识别的请求只会收到当前快照。 */
   private async handleMessage(raw: unknown): Promise<void> {
     const request = readChatRequest(raw);
@@ -79,11 +117,27 @@ export class ChatViewProvider implements WebviewViewProvider {
       case 'copyCode':
         await copyChatCode(request.text);
         return;
+      case 'prepareEditorContext': {
+        const { source, prompt } = EDITOR_DRAFTS[request.action];
+        await this.attachEditorContext(source, undefined, prompt);
+        return;
+      }
+      case 'openAttachment':
+        try {
+          await this.conversation.openAttachment(request.fileId);
+        } catch (error) {
+          const reason = error instanceof WorkspaceChatFileError ? error.message : '无法定位该附件。';
+          void window.showWarningMessage(reason);
+        }
+        return;
       case 'removeFile':
         this.conversation.removeFile(request.fileId);
         break;
       case 'setModel':
         this.conversation.setModel(request.modelId);
+        break;
+      case 'setReasoningEffort':
+        this.conversation.setReasoningEffort(request.effort);
         break;
       case 'setPermission':
         this.conversation.setPermission(request.mode);
@@ -138,11 +192,10 @@ export class ChatViewProvider implements WebviewViewProvider {
 
   /** 向当前视图发送会话快照。视图隐藏或销毁后会在下次握手时重新同步。 */
   private publishState(): void {
-    if (!this.view) {
-      return;
-    }
+    this.post({ type: 'state', state: this.conversation.snapshot });
+  }
 
-    const message: HostToWebviewMessage = { type: 'state', state: this.conversation.snapshot };
-    void Promise.resolve(this.view.webview.postMessage(message)).catch(() => undefined);
+  private post(message: HostToWebviewMessage): void {
+    if (this.view) void Promise.resolve(this.view.webview.postMessage(message)).catch(() => undefined);
   }
 }

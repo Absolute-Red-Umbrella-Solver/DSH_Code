@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ChatConversation, type PromptInput, type PromptResult } from '../src/extension/chat/ChatConversation.ts';
 import { WorkspaceChatFileError } from '../src/extension/chat/readWorkspaceChatFile.ts';
+import type { ChatTranscript } from '../src/extension/chat/sessionStore.ts';
 import { HarnessConversationRunner } from '../src/extension/harness/HarnessConversationRunner.ts';
 import type { ChatState, ContextUsage } from '../src/shared/protocol/chat.ts';
 import { readChatState } from '../src/webview/features/chat/readChatState.ts';
@@ -222,6 +223,7 @@ test('SDK 未确认入队时保留草稿、引用和空历史', async () => {
     modelId: 'deepseek-flash',
     prompt: '概要',
     files: [{ path: ATTACHMENT.path, content: '目录\n' }],
+    reasoningEffort: 'high',
   }]);
   assert.deepEqual(conversation.snapshot.submission, { id: 'request-1', accepted: false });
   assert.equal(conversation.snapshot.status, 'error');
@@ -435,4 +437,63 @@ test('SDK 切换到独立的运行时上下文后，失败也不会显示旧用�
   assert.deepEqual(conversation.snapshot.context, UNKNOWN_USAGE);
   assert.deepEqual(conversation.snapshot.submission, { id: 'replaced', accepted: false });
   assert.equal(conversation.snapshot.messages.length, 2);
+});
+
+test('编辑器选区的 ID 只定位登记的附件，授权后按行范围发送并保留标签', async () => {
+  const selection = { ...ATTACHMENT, detail: `${ATTACHMENT.path}:3-7`, kind: 'selection', unsaved: true } as const;
+  let opened = 0;
+  let reads = 0;
+  const requests: PromptInput[] = [];
+  const conversation = new ChatConversation(async (input) => {
+    requests.push(input);
+    return { ok: true, answer: '完成' };
+  });
+  conversation.addFiles([{
+    ...selection,
+    open: async () => { opened += 1; },
+    read: async () => { reads += 1; return '选区正文'; },
+  }]);
+  await conversation.openAttachment('../other.md');
+  await conversation.openAttachment(selection.id);
+  assert.equal(opened, 1);
+  assert.equal(reads, 0);
+  await conversation.submit('selection-turn', '解释选区', () => {});
+  const authorization = conversation.snapshot.authorization;
+  assert.ok(authorization);
+  assert.deepEqual(authorization.files, [selection]);
+  assert.equal(reads, 0);
+  await conversation.decidePermission(authorization.id, true, () => {});
+  assert.deepEqual(requests[0]?.files, [{ path: selection.detail, content: '选区正文' }]);
+  assert.deepEqual(conversation.snapshot.messages[0]?.files, [selection]);
+  assert.equal(reads, 1);
+});
+
+test('重载恢复模型、推理档位和消息，新会话清除可恢复记录', async () => {
+  const stored: ChatTranscript = {
+    runtime: 'harness',
+    modelId: 'deepseek-v4-pro',
+    reasoningEffort: 'max',
+    messages: [{ role: 'user', content: '旧消息', files: [ATTACHMENT] }],
+  };
+  const updates: (ChatTranscript | undefined)[] = [];
+  const requests: PromptInput[] = [];
+  const conversation = new ChatConversation(async (input) => {
+    requests.push(input);
+    return { ok: true, answer: '新答复' };
+  }, { runtime: 'harness', onTranscriptChanged: (transcript) => updates.push(transcript) });
+  conversation.restore(stored, true);
+  assert.equal(conversation.snapshot.permissionMode, 'ask');
+  assert.deepEqual(conversation.snapshot.attachments, []);
+  assert.equal(conversation.snapshot.contextResetAt, 1);
+  assert.deepEqual(updates, [{ ...stored, contextResetAt: 1 }]);
+  assert.equal(readChatState({ type: 'state', state: conversation.snapshot }), conversation.snapshot);
+
+  await conversation.submit('next-turn', '继续', () => {});
+  assert.equal(requests[0]?.reasoningEffort, 'max');
+  assert.equal(requests[0]?.modelId, 'deepseek-v4-pro');
+  assert.equal(updates.at(-1)?.messages.at(-1)?.content, '新答复');
+  assert.equal(conversation.startNewSession(), true);
+  assert.equal(updates.at(-1), undefined);
+  assert.equal(conversation.snapshot.contextResetAt, undefined);
+  assert.equal(conversation.snapshot.reasoningEffort, 'high');
 });

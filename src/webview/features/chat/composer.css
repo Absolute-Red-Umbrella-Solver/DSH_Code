@@ -320,7 +320,7 @@
   opacity: 0.8;
 }
 
-@media (max-width: 310px) {
+@media (max-width: 360px) {
   .choice-menu__full-value {
     display: none;
   }
@@ -328,22 +328,33 @@
   .choice-menu__short-value {
     display: inline;
   }
+  .chat .choice-menu__trigger {
+    gap: 2px;
+    padding-inline: 2px;
+  }
+
+  .choice-menu__chevron {
+    display: none;
+  }
+}
+
+@media (max-width: 235px) {
+  /* 三个菜单并排时，文件权限用保留无障碍名称与工具提示的图标。 */
+  .chat-composer__options > .choice-menu:nth-child(3):last-child .choice-menu__value {
+    display: none;
+  }
 }
 
 @media (max-width: 225px) {
-  .chat .choice-menu__trigger {
-    gap: 3px;
-    padding-inline: 3px;
-  }
-
   .chat-context__meter {
     width: 19px;
   }
 }
 
 @media (max-width: 190px) {
-  .choice-menu__chevron {
-    display: none;
+  .chat .choice-menu__trigger {
+    gap: 1px;
+    padding-inline: 1px;
   }
 
   .chat-context__meter {

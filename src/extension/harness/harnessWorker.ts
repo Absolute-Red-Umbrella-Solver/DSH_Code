@@ -1,5 +1,6 @@
-import { DeepSeekHarness, RequestTimeoutError } from '@deepseek-ai/dsh-sdk-client';
+import { DeepSeekHarness, JsonRpcResponseError, RequestTimeoutError, type DeepSeekHarnessOptions } from '@deepseek-ai/dsh-sdk-client';
 import { isAbsolute, relative } from 'node:path';
+import { REASONING_EFFORTS } from '../../shared/protocol/chat.ts';
 import { prepareHarnessEnvironment } from './harnessEnvironment.ts';
 import { readHarnessTurn } from './harnessTurnEvents.ts';
 import type { HarnessWorkerMessage, HarnessWorkerReply, HarnessWorkerRequest } from './workerProtocol.ts';
@@ -7,6 +8,7 @@ import type { HarnessWorkerMessage, HarnessWorkerReply, HarnessWorkerRequest } f
 const INITIALIZE_TIMEOUT_MS = 45_000;
 const REQUEST_TIMEOUT_MS = 120_000;
 type TurnStage = 'prepare' | 'start' | 'resume' | 'prompt' | 'wait';
+class SessionDirectoryMismatch extends Error {}
 
 /**
  * 用独立 Node 工作进程驱动一轮 SDK 对话，拿到结果后回收 CLI。
@@ -38,6 +40,8 @@ async function runTurn(request: HarnessWorkerRequest, signal: AbortSignal): Prom
       env: environment.env,
       provider: 'deepseek-official',
       model: request.modelId,
+      // IPC 已验证为适配器的四个取值。SDK 在类型上使用带品牌的字符串。
+      reasoningEffort: request.reasoningEffort as DeepSeekHarnessOptions['reasoningEffort'],
       initializeTimeoutMs: INITIALIZE_TIMEOUT_MS,
       requestTimeoutMs: REQUEST_TIMEOUT_MS,
       approvalRequests: true,
@@ -57,7 +61,7 @@ async function runTurn(request: HarnessWorkerRequest, signal: AbortSignal): Prom
     stage = 'resume';
     const session = request.sessionId ? await runtime.resumeSession(request.sessionId) : runtime.session();
     if (request.sessionId && relative(request.cwd, await session.getWorkingDirectory()) !== '') {
-      throw new Error('Harness session working directory mismatch');
+      throw new SessionDirectoryMismatch();
     }
 
     const subscription = client.subscribeSessionTree(session.id);
@@ -78,7 +82,15 @@ async function runTurn(request: HarnessWorkerRequest, signal: AbortSignal): Prom
     }
   } catch (error) {
     const message = describeFailure(stage, error, signal.aborted);
-    reply = { ok: false, error: message, accepted: acceptedSession ? true : undefined, sessionId: acceptedSession };
+    const resumeUnavailable = !signal.aborted && stage === 'resume' && request.sessionId
+      && (error instanceof SessionDirectoryMismatch || isMissingSession(error, request.sessionId));
+    reply = {
+      ok: false,
+      error: message,
+      accepted: acceptedSession ? true : undefined,
+      sessionId: acceptedSession,
+      resumeUnavailable: resumeUnavailable ? true : undefined,
+    };
   } finally {
     signal.removeEventListener('abort', stop);
     try {
@@ -99,6 +111,12 @@ async function runTurn(request: HarnessWorkerRequest, signal: AbortSignal): Prom
   return reply;
 }
 
+/** 当前 SDK 将服务端存储异常转为 JSON-RPC 的错误消息，缺失会话可按固定格式识别。 */
+function isMissingSession(error: unknown, sessionId: string): boolean {
+  return error instanceof JsonRpcResponseError && error.code === -32603
+    && error.message === `session "${sessionId}" not found`;
+}
+
 function describeFailure(stage: TurnStage, error: unknown, cancelled: boolean): string {
   if (cancelled) return 'Harness 工作进程已取消。';
   if (stage === 'prepare') return '无法准备 Harness 专用数据目录。';
@@ -114,16 +132,26 @@ function describeFailure(stage: TurnStage, error: unknown, cancelled: boolean): 
 
 function readRequest(value: unknown): HarnessWorkerRequest | undefined {
   if (value === null || typeof value !== 'object') return undefined;
-  const received = value as Partial<HarnessWorkerRequest>;
+  const received = value as Record<string, unknown>;
+  const reasoningEffort = REASONING_EFFORTS.find((effort) => effort === received.reasoningEffort);
   if (typeof received.cwd !== 'string' || !isAbsolute(received.cwd)
     || typeof received.cliEntry !== 'string' || !isAbsolute(received.cliEntry)
     || typeof received.dshHome !== 'string' || !isAbsolute(received.dshHome)
     || typeof received.modelId !== 'string' || !received.modelId
     || typeof received.prompt !== 'string' || !received.prompt.trim()
+    || (received.reasoningEffort !== undefined && reasoningEffort === undefined)
     || (received.sessionId !== undefined && (typeof received.sessionId !== 'string' || !received.sessionId))) {
     return undefined;
   }
-  return received as HarnessWorkerRequest;
+  return {
+    cwd: received.cwd,
+    cliEntry: received.cliEntry,
+    dshHome: received.dshHome,
+    modelId: received.modelId,
+    prompt: received.prompt,
+    sessionId: received.sessionId,
+    reasoningEffort,
+  };
 }
 
 /** 在同一 IPC 通道顺序派发回执与结果，发送最终结果后结束 IPC。 */

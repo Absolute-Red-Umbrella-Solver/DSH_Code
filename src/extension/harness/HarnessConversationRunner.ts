@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
 import type { ContextUsage } from '../../shared/protocol/chat.ts';
 import type { PromptInput, RunPrompt } from '../chat/ChatConversation.ts';
+import type { StoredChatSession } from '../chat/sessionStore.ts';
 import type { HarnessLaunch } from './readHarnessLaunch.ts';
 import { runHarnessWorker } from './runHarnessWorker.ts';
 import type { HarnessWorkerReply } from './workerProtocol.ts';
 
 const CANCELLED_TURN = { ok: false, error: 'Harness 工作进程已取消。' } as const;
 type TurnPreparation = { launch: HarnessLaunch; env: NodeJS.ProcessEnv };
+type RuntimeSession = NonNullable<StoredChatSession['runtimeSession']>;
 
 /** 将 VS Code 会话的一轮输入映射到 SDK，并管理连续对话的 Harness 会话标识。 */
 export class HarnessConversationRunner {
@@ -37,6 +39,26 @@ export class HarnessConversationRunner {
     return pending;
   };
 
+  /** 返回已获入队确认且可跨窗口核验的会话标识与凭据摘要。 */
+  get resumableSession(): RuntimeSession | undefined {
+    const { sessionId, credentialIdentity } = this;
+    if (sessionId && credentialIdentity) return { sessionId, credentialIdentity };
+  }
+
+  /** 恢复已有标识前仅读取当前凭据，实际启动和恢复延迟到下一轮发送。 */
+  async adoptSession(session: RuntimeSession): Promise<boolean> {
+    try {
+      const identity = fingerprintCredentials(await this.readWorkerEnvironment());
+      if (identity === undefined || identity !== session.credentialIdentity) return false;
+      this.resetSession();
+      this.sessionId = session.sessionId;
+      this.credentialIdentity = identity;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** 新建会话、切换模型或更换凭据时弃用旧标识，下一次发送使用独立的模型上下文。 */
   resetSession(): void {
     this.sessionId = undefined;
@@ -50,7 +72,7 @@ export class HarnessConversationRunner {
   }
 
   private async runTurn(
-    input: PromptInput, accept: () => void, resetUsage: () => void, signal: AbortSignal,
+    input: PromptInput, accept: () => void, resetUsage: (contextLost?: true) => void, signal: AbortSignal,
   ): ReturnType<RunPrompt> {
     let preparation: TurnPreparation | undefined;
     try {
@@ -61,25 +83,38 @@ export class HarnessConversationRunner {
     if (!preparation || signal.aborted) return CANCELLED_TURN;
     const { launch, env } = preparation;
 
-    if (this.updateCredentialIdentity(env)) resetUsage();
-    const result = await runHarnessWorker(launch, {
+    this.updateCredentialIdentity(env, resetUsage);
+    const turn = {
       modelId: input.modelId,
+      reasoningEffort: input.reasoningEffort,
       prompt: formatHarnessPrompt(input),
-      sessionId: this.sessionId,
-    }, {
+    };
+    let accepted = false;
+    const acceptSession = (sessionId: string) => {
+      this.sessionId = sessionId;
+      if (accepted) return;
+      accepted = true;
+      accept();
+    };
+    const options = {
       env,
       signal,
-      onAccepted: (sessionId) => {
-        this.sessionId = sessionId;
-        accept();
-      },
-    });
-
-    if (result.ok || (result.accepted && result.sessionId)) {
-      this.sessionId = result.sessionId;
-      accept();
+      onAccepted: acceptSession,
+    };
+    const previousSessionId = this.sessionId;
+    let result = await runHarnessWorker(launch, { ...turn, sessionId: previousSessionId }, options);
+    if (!result.ok && result.resumeUnavailable && previousSessionId && !accepted && !result.accepted && !signal.aborted) {
+      this.resetSession();
+      resetUsage(true);
+      // 旧标识不可恢复且尚未入队时，当前输入可以安全地在新会话接续。
+      result = await runHarnessWorker(launch, turn, options);
     }
-    if (!result.ok) return { ok: false, error: result.error, shutdownFailed: result.shutdownFailed };
+
+    if (!result.ok) {
+      if (result.accepted && result.sessionId) acceptSession(result.sessionId);
+      return { ok: false, error: result.error, shutdownFailed: result.shutdownFailed };
+    }
+    acceptSession(result.sessionId);
     // SDK 只在模型上下文变化时发出窗口事件。同一会话续聊时沿用已知上限。
     if (result.modelContext) this.contextLimit = result.modelContext.limitTokens ?? null;
     return { ok: true, answer: result.answer, context: readModelContext(result, this.contextLimit) };
@@ -103,17 +138,22 @@ export class HarnessConversationRunner {
     }
   }
 
-  /** 凭据或服务变化时清除 SDK 历史标识，返回是否需要同步清除界面用量。 */
-  private updateCredentialIdentity(env: NodeJS.ProcessEnv): boolean {
-    // 只跨轮保存摘要，不缓存密钥明文。
-    const identity = createHash('sha256')
-      .update(JSON.stringify([env.DEEPSEEK_API_KEY, env.DEEPSEEK_BASE_URL]))
-      .digest('hex');
-    if (this.credentialIdentity === identity) return false;
+  /** 凭据或服务变化时清除旧上下文，并通知界面实际发生的会话切换。 */
+  private updateCredentialIdentity(env: NodeJS.ProcessEnv, resetUsage: (contextLost?: true) => void): void {
+    const identity = fingerprintCredentials(env);
+    if (this.credentialIdentity === identity) return;
+    const contextLost = this.sessionId === undefined ? undefined : true;
     this.resetSession();
     this.credentialIdentity = identity;
-    return true;
+    resetUsage(contextLost);
   }
+}
+
+/** 只保存恢复所需的摘要，密钥缺失时没有可用的绑定。 */
+function fingerprintCredentials(env: NodeJS.ProcessEnv): string | undefined {
+  const key = env.DEEPSEEK_API_KEY?.trim();
+  if (!key) return;
+  return createHash('sha256').update(JSON.stringify([key, env.DEEPSEEK_BASE_URL])).digest('hex');
 }
 
 /** 仅将宿主已获准读取的工作区相对路径和文本作为引用数据附加到提示词。 */

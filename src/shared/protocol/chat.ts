@@ -18,10 +18,21 @@ export const CHAT_MODELS = [
   { id: 'deepseek-pro', label: 'DeepSeek Pro', contextLimit: 256_000 },
 ] as const;
 
-/** SDK 所用的 deepseek-official 模型标识，上下文上限等待实际回传。 */
+export const REASONING_EFFORTS = ['off', 'low', 'high', 'max'] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+export const DEFAULT_REASONING_EFFORT: ReasoningEffort = 'high';
+const HARNESS_CONTEXT_LIMIT = 1_048_576;
+
+/** 与锁定的 SDK 所附 deepseek-official 模型目录一致。 */
 export const HARNESS_CHAT_MODELS = [
-  { id: 'deepseek-flash', label: 'DeepSeek Flash' },
-  { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+  {
+    id: 'deepseek-flash', label: 'DeepSeek Flash', contextLimit: HARNESS_CONTEXT_LIMIT,
+    capabilities: { image: true }, reasoningEfforts: REASONING_EFFORTS,
+  },
+  {
+    id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro', contextLimit: HARNESS_CONTEXT_LIMIT,
+    capabilities: { image: false }, reasoningEfforts: REASONING_EFFORTS,
+  },
 ] as const;
 
 export type ChatRuntime = 'demo' | 'harness';
@@ -35,6 +46,9 @@ export function chatModels(runtime: ChatRuntime) {
 export const PERMISSION_MODES = ['ask', 'allow', 'deny'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
+export const EDITOR_CONTEXT_ACTIONS = ['explainSelection', 'reviewFile', 'suggestSelection'] as const;
+export type EditorContextAction = (typeof EDITOR_CONTEXT_ACTIONS)[number];
+
 /** SDK 缺少用量或窗口时对应值为 null，演示的用量与上限均为本地估算。 */
 export type ContextUsage = {
   readonly usedTokens: number | null;
@@ -47,6 +61,10 @@ export type ChatAttachment = {
   readonly id: string;
   readonly name: string;
   readonly path: string;
+  readonly kind?: 'file' | 'selection';
+  readonly detail?: string;
+  /** 引用指向尚未保存的编辑器版本，授权时展示这一区别。 */
+  readonly unsaved?: true;
 };
 
 /** 仅供展示的消息。已发送的用户消息保留当时的文件标签。 */
@@ -70,6 +88,9 @@ export type ChatState = {
   readonly attachments: readonly ChatAttachment[];
   readonly permissionMode: PermissionMode;
   readonly modelId: ChatModelId;
+  readonly reasoningEffort?: ReasoningEffort;
+  /** 上下文重置前的消息数，界面在对应位置插入分隔。 */
+  readonly contextResetAt?: number;
   readonly context: ContextUsage;
   /** 等待本轮文件读取授权时展示，ID 绑定一次确认。 */
   readonly authorization?: { readonly id: string; readonly files: readonly ChatAttachment[] };
@@ -84,11 +105,16 @@ export type WebviewToHostMessage =
   | { readonly type: 'submit'; readonly requestId: string; readonly prompt: string }
   | { readonly type: 'cancel'; readonly requestId: string }
   | { readonly type: 'removeFile'; readonly fileId: string }
+  | { readonly type: 'openAttachment'; readonly fileId: string }
+  | { readonly type: 'prepareEditorContext'; readonly action: EditorContextAction }
   | { readonly type: 'setPermission'; readonly mode: PermissionMode }
   | { readonly type: 'setModel'; readonly modelId: ChatModelId }
+  | { readonly type: 'setReasoningEffort'; readonly effort: ReasoningEffort }
   | { readonly type: 'decidePermission'; readonly authorizationId: string; readonly allow: boolean }
   | { readonly type: 'openExternal'; readonly url: string }
   | { readonly type: 'openFile'; readonly path: string }
   | { readonly type: 'copyCode'; readonly text: string };
 
-export type HostToWebviewMessage = { readonly type: 'state'; readonly state: ChatState };
+export type HostToWebviewMessage =
+  | { readonly type: 'state'; readonly state: ChatState }
+  | { readonly type: 'editorDraft'; readonly prompt: string };

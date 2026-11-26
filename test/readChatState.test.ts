@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ChatState, ContextUsage } from '../src/shared/protocol/chat.ts';
-import { readChatState } from '../src/webview/features/chat/readChatState.ts';
+import { readChatState, readEditorDraft } from '../src/webview/features/chat/readChatState.ts';
 
 const HARNESS_STATE: ChatState = {
   runtime: 'harness',
@@ -62,4 +62,25 @@ test('停止元数据须与轮次状态一致，旧快照仍可读取', () => {
   ]) {
     assert.equal(readChatState({ type: 'state', state }), undefined);
   }
+});
+
+test('校验恢复分隔、推理档位和编辑器附件标签', () => {
+  const state = {
+    ...HARNESS_STATE,
+    messages: [{ role: 'user', content: '上一轮' }],
+    contextResetAt: 1,
+    reasoningEffort: 'off',
+    attachments: [{ id: 'a', path: 'src/a.ts', name: 'a.ts', kind: 'selection', detail: 'src/a.ts:2', unsaved: true }],
+  };
+  assert.equal(readChatState({ type: 'state', state }), state);
+  for (const invalid of [
+    { ...state, contextResetAt: 0 },
+    { ...state, contextResetAt: 2 },
+    { ...state, reasoningEffort: 'medium' },
+    { ...state, attachments: [{ ...state.attachments[0], unsaved: 'yes' }] },
+  ]) {
+    assert.equal(readChatState({ type: 'state', state: invalid }), undefined);
+  }
+  assert.equal(readEditorDraft({ type: 'editorDraft', prompt: '请解释选区。' }), '请解释选区。');
+  assert.equal(readEditorDraft({ type: 'editorDraft', prompt: '  ' }), undefined);
 });

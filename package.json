@@ -28,6 +28,70 @@
       {
         "command": "dshCode.clearApiKey",
         "title": "DSH Code: 清除已保存的 DeepSeek API Key"
+      },
+      {
+        "command": "dshCode.attachSelection",
+        "title": "DSH Code: 引用选区",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "dshCode.attachActiveFile",
+        "title": "DSH Code: 引用当前文件",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "dshCode.attachExplorerFile",
+        "title": "DSH Code: 引用资源管理器文件",
+        "enablement": "isWorkspaceTrusted"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "dshCode.attachSelection",
+          "when": "isWorkspaceTrusted && resourceScheme == file && editorHasSelection",
+          "group": "navigation@35"
+        },
+        {
+          "command": "dshCode.attachActiveFile",
+          "when": "isWorkspaceTrusted && resourceScheme == file",
+          "group": "navigation@36"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "dshCode.attachExplorerFile",
+          "when": "isWorkspaceTrusted && resourceScheme == file && !explorerResourceIsFolder",
+          "group": "navigation@35"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "dshCode.attachSelection",
+          "when": "isWorkspaceTrusted && resourceScheme == file && editorHasSelection"
+        },
+        {
+          "command": "dshCode.attachActiveFile",
+          "when": "isWorkspaceTrusted && resourceScheme == file"
+        },
+        {
+          "command": "dshCode.attachExplorerFile",
+          "when": "false"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "dshCode.attachSelection",
+        "key": "ctrl+alt+shift+j",
+        "mac": "cmd+alt+shift+j",
+        "when": "isWorkspaceTrusted && editorTextFocus && resourceScheme == file && editorHasSelection"
+      },
+      {
+        "command": "dshCode.attachActiveFile",
+        "key": "ctrl+alt+shift+k",
+        "mac": "cmd+alt+shift+k",
+        "when": "isWorkspaceTrusted && editorTextFocus && resourceScheme == file"
       }
     ],
     "configuration": {

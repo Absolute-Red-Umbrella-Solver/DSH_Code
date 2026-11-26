@@ -1,6 +1,6 @@
 # DSH Code 项目说明
 
-DSH Code 是 VS Code 右侧的会话扩展，使用 TypeScript 扩展宿主和 React Webview。默认由官方 DeepSeek Harness SDK 驱动会话，支持 Markdown 回复、停止生成、经授权的项目文件引用、模型切换及 SDK 上报的上下文用量。也可显式选择本地演示。
+DSH Code 是 VS Code 右侧的会话扩展，使用 TypeScript 扩展宿主和 React Webview。默认由官方 DeepSeek Harness SDK 驱动会话，支持 Markdown 回复、停止生成、经授权的编辑器和文件引用、模型与推理档位切换，以及重载后的会话恢复。也可显式选择本地演示。
 
 SDK 使用标准输入输出与它启动的同版本 Harness CLI 通信。扩展不安装 DSH 原生插件，也不连接用户已正常启动的 `dsh web`、使用其令牌或共享原有 Web 会话。SDK 支持的连接方式见[官方 SDK 使用文档](https://unpkg.com/@deepseek-ai/dsh-sdk-client@0.2.2-rc.5/README.zh.md#use-this-package)。
 
@@ -39,12 +39,19 @@ $env:DSH_CODE_CLI_ENTRY = node -e "const fromSdk = require('node:module').create
 
 从该 PowerShell 启动 VS Code，或将输出路径填入 `dshCode.harness.cliEntry` 的用户设置。
 
-### 权限和会话
+### 编辑器引用
+
+- 在编辑器右键菜单选择 **DSH Code: 引用选区** 或 **引用当前文件**。Windows 和 Linux 的快捷键分别是 `Ctrl+Alt+Shift+J` 和 `Ctrl+Alt+Shift+K`，macOS 使用 `Cmd` 代替 `Ctrl`。资源管理器的文件右键菜单也可加入引用，侧栏的文件选择器仍可使用。
+- 空白对话提供「解释选区」「审阅当前文件」和「修复建议」，加入引用并生成待发送草稿。点击输入区的引用标签可回到文件或选区。
+- 编辑器入口要求受信任的本地工作区，选区须为单个连续选区。每轮最多引用 6 个 UTF-8 附件，每项最多 32 KiB。未保存的缓冲区会单独标注，引用后如果内容版本发生变化，需要重新加入。默认在发送前确认要提交的文本范围。
+
+### 模型和会话
 
 - 侧栏通过 SDK 启动 `sdk-minimal`，并在启动补丁中启用 Harness 内置身份声明。新会话的系统提示词以 `You are an AI agent powered by DeepSeek Harness.` 开头。安装新版 VSIX 后重载 VS Code，点击新建对话可在独立的上下文中复测。
-- 默认每轮确认是否将所选文件的文本发给模型。每轮最多引用 6 个本地 UTF-8 文件，每个最多 32 KiB。原生工具和命令执行未开放。
-- 模型、凭据和服务地址不变时继续使用当前 SDK 会话。切换模型或更换凭据、服务地址后使用独立上下文，界面保留旧消息供查看；新建会话会清空界面。扩展重载后不恢复界面历史。
-- 用量取自当前 SDK 上下文最近一次成功回复上报的输入 token（含缓存读写），不将输出计作输入用量。更换凭据后的第一轮发送会清除旧用量。未上报的用量或上限会明确标注，演示则标注估算。
+- Flash、V4 Pro 的目录窗口均为 1,048,576 tokens。Flash 支持图像，V4 Pro 支持文本。图片能力显示在模型列表中。推理强度支持关闭、低、高、最高，默认高，下一轮发送时生效。
+- 最近一次成功回复的输入用量来自 SDK，含缓存读写。窗口优先显示 SDK 上报值，缺失时使用模型目录值。演示用量标注为估算。
+- 当前对话按工作区和运行模式保存在 VS Code 本地存储。重载后恢复最近至多 200 条完整消息（总量上限 4 MiB）、附件标签、模型和推理档位。草稿、当前附件和授权需重新设置。
+- 模型、凭据、服务地址匹配且旧 SDK 会话可用时，下一轮自动续聊。切换模型或失去旧上下文时，旧消息继续显示，侧栏标记上下文重置。新建对话清空当前本地聊天记录。
 
 ### 停止生成与查看回复
 
@@ -53,7 +60,7 @@ $env:DSH_CODE_CLI_ENTRY = node -e "const fromSdk = require('node:module').create
 
 ### 验证和调试
 
-`pnpm typecheck` 检查类型，`pnpm test` 运行单元测试，构建后用 `pnpm test:harness` 验证实际 SDK 与本机模拟模型通信。回环测试使用合成凭据，同时检查出站请求的 `system` 首段和原有角色前缀。真实模型调用失败时先看侧栏错误，再通过 `F5` 的调试控制台和宿主断点排查 `src/extension/harness/readHarnessLaunch.ts`。扩展不向 Webview 转发 SDK 原始错误或凭据。
+`pnpm typecheck` 检查类型，`pnpm test` 运行单元测试，构建后用 `pnpm test:harness` 验证实际 SDK 与本机模拟模型通信。回环测试使用合成凭据，覆盖推理参数、停止生成和 SDK 会话续接，也检查出站请求的 `system` 首段和原有角色前缀。真实模型调用失败时先看侧栏错误，再通过 `F5` 的调试控制台和宿主断点排查 `src/extension/harness/readHarnessLaunch.ts`。扩展不向 Webview 转发 SDK 原始错误或凭据。
 
 Windows 下已通过扩展使用的工作进程完成一次官方 Flash 模型调用，取得真实回复和用量。VS Code 侧栏的真实模型操作及 Pro 模型仍需验收，详见[项目计划](docs/项目计划.md)。
 

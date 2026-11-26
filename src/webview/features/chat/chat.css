@@ -177,6 +177,22 @@ body {
   list-style: none;
 }
 
+.chat__context-reset {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-block: 10px;
+  color: var(--dsh-muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.chat__context-reset::before, .chat__context-reset::after {
+  content: "";
+  flex: 1 0 10px;
+  border-top: 1px solid var(--dsh-border);
+}
+
 .chat__message {
   padding: 9px;
 }

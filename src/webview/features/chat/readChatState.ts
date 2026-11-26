@@ -1,5 +1,7 @@
 import {
+  MAX_PROMPT_LENGTH,
   PERMISSION_MODES,
+  REASONING_EFFORTS,
   chatModels,
   type ChatAttachment,
   type ChatMessage,
@@ -17,12 +19,18 @@ export function readChatState(value: unknown): ChatState | undefined {
   return value.state;
 }
 
+/** 快捷操作只允许宿主填入一段待用户确认的消息。 */
+export function readEditorDraft(value: unknown): string | undefined {
+  if (isRecord(value) && value.type === "editorDraft" && typeof value.prompt === "string"
+    && value.prompt.length <= MAX_PROMPT_LENGTH && value.prompt.trim()) return value.prompt;
+}
+
 /** 校验界面实际读取的字段，包括授权界面所需的完整文件清单。 */
 function isChatState(value: unknown): value is ChatState {
   if (!isRecord(value)) return false;
   const {
     runtime, status, messages, modelId, permissionMode, attachments, context,
-    authorization, submission, error, activeRequestId, stopping, stopped,
+    authorization, submission, error, activeRequestId, stopping, stopped, reasoningEffort, contextResetAt,
   } = value;
   return (
     (runtime === "demo" || runtime === "harness") &&
@@ -30,6 +38,8 @@ function isChatState(value: unknown): value is ChatState {
     Array.isArray(messages) &&
     messages.every(isChatMessage) &&
     chatModels(runtime).some((model) => model.id === modelId) &&
+    (reasoningEffort === undefined || runtime === "harness" && REASONING_EFFORTS.some((effort) => effort === reasoningEffort)) &&
+    (contextResetAt === undefined || runtime === "harness" && isCount(contextResetAt, 1) && contextResetAt <= messages.length) &&
     PERMISSION_MODES.some((mode) => mode === permissionMode) &&
     isFileList(attachments) &&
     isContextUsage(context) &&
@@ -62,7 +72,10 @@ function isFileList(value: unknown): value is readonly ChatAttachment[] {
     isRecord(file) &&
     typeof file.id === "string" &&
     typeof file.name === "string" &&
-    typeof file.path === "string"
+    typeof file.path === "string" &&
+    (file.kind === undefined || file.kind === "file" || file.kind === "selection") &&
+    (file.detail === undefined || typeof file.detail === "string") &&
+    (file.unsaved === undefined || file.unsaved === true)
   ));
 }
 

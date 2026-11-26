@@ -6,10 +6,12 @@ import {
   type ChatMessage,
   type ChatModelId,
   type ChatState,
+  type EditorContextAction,
   type PermissionMode,
+  type ReasoningEffort,
 } from "../../../shared/protocol/chat.ts";
 import { postToHost, subscribeToHost } from "../../platform/vscode.ts";
-import { readChatState } from "./readChatState.ts";
+import { readChatState, readEditorDraft } from "./readChatState.ts";
 
 interface PendingPrompt {
   id: string;
@@ -32,6 +34,11 @@ export function useChat() {
 
   useEffect(() => {
     function receive(data: unknown): void {
+      const suggested = readEditorDraft(data);
+      if (suggested) {
+        if (pending.current === null) setDraft((current) => current.trim() ? current : suggested);
+        return;
+      }
       const next = readChatState(data);
       if (!next) return;
 
@@ -103,6 +110,8 @@ export function useChat() {
     messages: state?.messages ?? EMPTY_MESSAGES,
     attachments: state?.attachments ?? EMPTY_FILES,
     modelId: state?.modelId ?? INITIAL_MODEL.id,
+    reasoningEffort: state?.reasoningEffort,
+    contextResetAt: state?.contextResetAt,
     permissionMode: state?.permissionMode ?? "ask",
     context: state?.context,
     authorization: state?.authorization,
@@ -121,8 +130,11 @@ export function useChat() {
     decidePermission,
     configureApiKey,
     pickFiles: () => postToHost({ type: "pickFiles" }),
+    prepareEditorContext: (action: EditorContextAction) => postToHost({ type: "prepareEditorContext", action }),
+    openAttachment: (fileId: string) => postToHost({ type: "openAttachment", fileId }),
     removeFile: (fileId: string) => postToHost({ type: "removeFile", fileId }),
     setModel: (modelId: ChatModelId) => postToHost({ type: "setModel", modelId }),
+    setReasoningEffort: (effort: ReasoningEffort) => postToHost({ type: "setReasoningEffort", effort }),
     setPermission: (mode: PermissionMode) => postToHost({ type: "setPermission", mode }),
     newSession,
   };

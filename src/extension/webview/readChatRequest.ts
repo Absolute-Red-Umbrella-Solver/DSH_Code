@@ -1,9 +1,11 @@
 import {
   CHAT_MODELS,
+  EDITOR_CONTEXT_ACTIONS,
   HARNESS_CHAT_MODELS,
   MAX_CLIPBOARD_TEXT_LENGTH,
   MAX_PROMPT_LENGTH,
   PERMISSION_MODES,
+  REASONING_EFFORTS,
   type WebviewToHostMessage,
 } from '../../shared/protocol/chat.ts';
 import { readExternalChatUrl, readWorkspaceChatLink } from '../../shared/protocol/chatLinks.ts';
@@ -33,10 +35,17 @@ export function readChatRequest(value: unknown): WebviewToHostMessage | undefine
       return prompt ? { type: 'submit', requestId: value.requestId, prompt } : undefined;
     }
     case 'removeFile':
+    case 'openAttachment':
       if ('fileId' in value && isMessageId(value.fileId)) {
-        return { type: 'removeFile', fileId: value.fileId };
+        return value.type === 'removeFile'
+          ? { type: 'removeFile', fileId: value.fileId }
+          : { type: 'openAttachment', fileId: value.fileId };
       }
       break;
+    case 'prepareEditorContext': {
+      const action = 'action' in value && EDITOR_CONTEXT_ACTIONS.find((option) => option === value.action);
+      return action ? { type: 'prepareEditorContext', action } : undefined;
+    }
     case 'cancel':
       if ('requestId' in value && isMessageId(value.requestId)) {
         return { type: 'cancel', requestId: value.requestId };
@@ -64,6 +73,10 @@ export function readChatRequest(value: unknown): WebviewToHostMessage | undefine
       const model = 'modelId' in value
         && [...CHAT_MODELS, ...HARNESS_CHAT_MODELS].find((option) => option.id === value.modelId);
       return model ? { type: 'setModel', modelId: model.id } : undefined;
+    }
+    case 'setReasoningEffort': {
+      const effort = 'effort' in value && REASONING_EFFORTS.find((option) => option === value.effort);
+      return effort ? { type: 'setReasoningEffort', effort } : undefined;
     }
     case 'decidePermission':
       if ('authorizationId' in value && isMessageId(value.authorizationId)
