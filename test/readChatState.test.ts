@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ChatState, ContextUsage } from '../src/shared/protocol/chat.ts';
-import { readChatState, readEditorDraft } from '../src/webview/features/chat/readChatState.ts';
+import {
+  applyChatActivity, readChatActivityUpdate, readChatCapabilities, readChatState, readEditorDraft, readNewSessionResult,
+} from '../src/webview/features/chat/readChatState.ts';
 
 const HARNESS_STATE: ChatState = {
   runtime: 'harness',
@@ -45,6 +47,34 @@ test('界面拒绝运行方式与模型不匹配、伪造的 SDK 估算和无效
   }
 });
 
+test('界面接受授权轮次标识、新建结果、图片标签和已知用量', () => {
+  const usage = { inputTokens: 3, outputTokens: 6, cacheReadTokens: 11, cacheWriteTokens: 2 };
+  const images = [{ id: 'image-1', name: '截图.png' }];
+  const state: ChatState = {
+    ...HARNESS_STATE,
+    status: 'awaitingPermission',
+    activeRequestId: 'turn-2',
+    authorization: { id: 'approval-1', files: [{ id: 'file-1', name: 'sample.ts', path: 'sample.ts' }] },
+    messages: [{ role: 'user', content: '', images }],
+    context: { usedTokens: 16, limitTokens: null, source: 'reported', session: usage },
+  };
+  assert.strictEqual(readChatState({ type: 'state', state }), state);
+  for (const invalid of [
+    { ...state, activeRequestId: '../bad' },
+    { ...state, messages: [{ role: 'assistant', content: '答复', images }] },
+    { ...state, messages: [{ role: 'user', content: '', images: [...images, ...images] }] },
+    { ...state, context: { ...state.context, session: { ...usage, outputTokens: 1.5 } } },
+    { ...state, context: { ...state.context, turn: { ...usage, cacheReadTokens: -1 } } },
+  ]) {
+    assert.equal(readChatState({ type: 'state', state: invalid }), undefined);
+  }
+
+  const result = { type: 'newSessionResult', requestId: 'reset-1', accepted: false };
+  assert.deepEqual(readNewSessionResult({ ...result, unrelated: true }), result);
+  assert.equal(readNewSessionResult({ ...result, requestId: '' }), undefined);
+  assert.equal(readNewSessionResult({ ...result, accepted: 'false' }), undefined);
+});
+
 test('停止元数据须与轮次状态一致，旧快照仍可读取', () => {
   for (const state of [
     { ...HARNESS_STATE, status: 'running' },
@@ -83,4 +113,44 @@ test('校验恢复分隔、推理档位和编辑器附件标签', () => {
   }
   assert.equal(readEditorDraft({ type: 'editorDraft', prompt: '请解释选区。' }), '请解释选区。');
   assert.equal(readEditorDraft({ type: 'editorDraft', prompt: '  ' }), undefined);
+});
+
+test('能力握手只接收已知能力，未知消息和旧快照保持兼容', () => {
+  const future = { type: 'future', capabilities: { toolActivity: true }, state: HARNESS_STATE };
+  assert.deepEqual(readChatCapabilities({ type: 'ready', capabilities: { toolActivity: true, another: true } }), { toolActivity: true });
+  assert.deepEqual(readChatCapabilities({ type: 'ready', capabilities: { another: true } }), { toolActivity: false });
+  assert.equal(readChatCapabilities(future), undefined);
+  assert.equal(readChatState(future), undefined);
+  assert.equal(readChatActivityUpdate(future), undefined);
+  assert.equal(readEditorDraft(future), undefined);
+  assert.strictEqual(readChatState({ type: 'state', state: HARNESS_STATE }), HARNESS_STATE);
+});
+
+test('工具增量仅更新当前已入队的用户消息，不接收无效路径和迟到事件', () => {
+  const running: ChatState = {
+    ...HARNESS_STATE, status: 'running', activeRequestId: 'turn-current',
+    messages: [{ role: 'user', content: '上个问题' }, { role: 'user', content: '找入口' }],
+  };
+  const activity = { id: 'glob-1', tool: 'glob', status: 'running', summary: '查找入口文件' };
+  const source = { type: 'activity', requestId: 'turn-current', messageIndex: 1, activity };
+  const started = readChatActivityUpdate(source);
+  assert.ok(started);
+  const updated = applyChatActivity(running, started);
+  assert.ok(updated);
+  assert.strictEqual(updated.messages[0], running.messages[0]);
+  assert.deepEqual(updated.messages[1].activities, [activity]);
+  assert.strictEqual(applyChatActivity(running, { ...started, requestId: 'turn-old' }), running);
+  assert.strictEqual(applyChatActivity(running, { ...started, messageIndex: 0 }), running);
+
+  const done = readChatActivityUpdate({
+    ...source,
+    activity: { ...activity, status: 'succeeded', files: ['src\\main.ts'], extra: 'fixture-private-output' },
+  });
+  assert.ok(done);
+  assert.deepEqual(done.activity, { ...activity, status: 'succeeded', files: ['src/main.ts'] });
+  const finished = applyChatActivity(updated, done);
+  assert.strictEqual(applyChatActivity(finished, started), finished);
+  for (const file of ['../outside.ts', 'C:\\outside.ts', '/outside.ts', '\\\\server\\share\\outside.ts']) {
+    assert.equal(readChatActivityUpdate({ ...source, activity: { ...activity, files: [file] } }), undefined);
+  }
 });

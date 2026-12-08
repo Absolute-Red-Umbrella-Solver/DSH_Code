@@ -3,6 +3,14 @@ import { constants } from 'node:fs';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import manifest from '../../../package.json' with { type: 'json' };
+import type { WorkspaceToolScope } from '../../shared/protocol/chat.ts';
+import { isLocalWorkspacePath } from './workspace/workspaceFiles.ts';
+
+type LaunchWorkspace = {
+  readonly trusted: boolean;
+  readonly writeEnabled?: boolean;
+  readonly folders: readonly { readonly path?: string; readonly name: string }[];
+};
 
 type LaunchOptions = {
   readonly extensionPath: string;
@@ -10,6 +18,7 @@ type LaunchOptions = {
   readonly nodeExecutable?: string;
   readonly cliEntry?: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly workspace?: LaunchWorkspace;
 };
 
 export type HarnessLaunch = {
@@ -18,11 +27,34 @@ export type HarnessLaunch = {
   readonly workerEntry: string;
   readonly cwd: string;
   readonly dshHome: string;
+  readonly processCwd?: string;
+  readonly isolatedCwd?: string;
+  readonly workspacePlugin?: string;
+  readonly workspaceWrite?: true;
+  readonly toolScope?: WorkspaceToolScope;
 };
 
 const sdkPackage = '@deepseek-ai/dsh-sdk-client';
 const cliPackage = '@deepseek-ai/dsh';
 const sdkVersion = manifest.dependencies[sdkPackage];
+
+/** 版本不匹配时保留明确的原因，调用方可回落到本地演示。 */
+export class HarnessCliMismatchError extends Error {}
+
+export function initialWorkspaceToolScope(workspace?: LaunchWorkspace): WorkspaceToolScope {
+  const first = workspace?.folders[0];
+  if (workspace && !workspace.trusted) return { mode: 'isolated', reason: '工作区未受信任，已关闭文件工具。' };
+  if (!first) return { mode: 'isolated', reason: '未打开工作区，已关闭文件工具。' };
+  if (!first.path || !isLocalWorkspacePath(first.path)) {
+    return { mode: 'isolated', reason: '首个工作区文件夹不是受支持的本机目录，已关闭文件工具。' };
+  }
+  const folderName = first.name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').trim().slice(0, 256) || '首个文件夹';
+  return {
+    mode: 'workspace', folderName,
+    ...(workspace.folders.length > 1 && { multiRoot: true }),
+    ...(workspace.writeEnabled === true && { writeEnabled: true }),
+  };
+}
 
 /**
  * 定位 SDK 工作进程和与已打包 SDK 匹配的 CLI。配置仅来自用户设置或启动环境。
@@ -38,19 +70,54 @@ export async function readHarnessLaunch(options: LaunchOptions): Promise<Harness
   const workerEntry = join(extensionPath, 'dist', 'harness-worker.mjs');
   if (!await isFile(workerEntry)) throw new Error('未找到 Harness SDK 产物，请先运行 pnpm build 或重新安装扩展。');
 
-  const [nodeExecutable, cliEntry] = await Promise.all([
+  const explicitCli = configured(options.cliEntry, env.DSH_CODE_CLI_ENTRY);
+  const [nodeExecutable, cli] = await Promise.all([
     findNode(configured(options.nodeExecutable, env.DSH_CODE_NODE_EXECUTABLE), env),
-    findCli(configured(options.cliEntry, env.DSH_CODE_CLI_ENTRY), extensionPath),
+    selectCli(explicitCli, extensionPath),
   ]);
-  const cwd = join(storagePath, 'harness-workspace');
+  const isolatedCwd = join(storagePath, 'harness-workspace');
   const dshHome = join(storagePath, 'harness-home');
   try {
-    // 会话可以跨轮恢复，但 CLI 不以用户打开的项目为工作目录或配置根。
-    await Promise.all([mkdir(cwd, { recursive: true }), mkdir(dshHome, { recursive: true })]);
+    // CLI 进程和日志始终留在私有目录，工作区只作为 SDK 的会话 cwd。
+    await Promise.all([mkdir(isolatedCwd, { recursive: true }), mkdir(dshHome, { recursive: true })]);
   } catch {
     throw new Error('无法创建 Harness SDK 专用目录，请检查 VS Code 数据目录的权限。');
   }
-  return { nodeExecutable, cliEntry, workerEntry, cwd, dshHome };
+  const base = { nodeExecutable, cliEntry: cli.entry, workerEntry, cwd: isolatedCwd, dshHome };
+  const scope = initialWorkspaceToolScope(options.workspace);
+  if (cli.mismatch) {
+    return isolateHarnessLaunch(base, `${cli.mismatch} 已使用匹配 CLI，当前轮次关闭文件工具。`);
+  }
+  if (scope.mode === 'isolated') return options.workspace ? { ...base, toolScope: scope } : base;
+
+  const workspacePath = options.workspace?.folders[0].path;
+  const workspacePlugin = join(extensionPath, 'dist', 'harness-workspace-tools.mjs');
+  if (!await isFile(workspacePlugin)) {
+    return isolateHarnessLaunch(base, '未找到工作区工具产物，已关闭文件工具。');
+  }
+  try {
+    const cwd = workspacePath && await realpath(workspacePath);
+    if (cwd && isLocalWorkspacePath(cwd) && (await stat(cwd)).isDirectory()) {
+      return {
+        ...base, cwd, processCwd: isolatedCwd, isolatedCwd, workspacePlugin,
+        ...(scope.writeEnabled && { workspaceWrite: true }), toolScope: scope,
+      };
+    }
+  } catch {
+    // 首根不可访问时保持会话可用，不检查其他工作区文件夹。
+  }
+  return isolateHarnessLaunch(base, '首个工作区文件夹不可用，已关闭文件工具。');
+}
+
+/** 保留同一套 CLI 和用户数据，退出工作区 cwd 后关闭工作区工具。 */
+export function isolateHarnessLaunch(launch: HarnessLaunch, reason: string): HarnessLaunch {
+  return {
+    ...launch,
+    cwd: launch.isolatedCwd ?? launch.cwd,
+    workspacePlugin: undefined,
+    workspaceWrite: undefined,
+    toolScope: { mode: 'isolated', reason },
+  };
 }
 
 function configured(setting: unknown, environment: string | undefined): string | undefined {
@@ -86,22 +153,41 @@ async function findNode(explicit: string | undefined, env: NodeJS.ProcessEnv): P
 }
 
 /** VSIX 不带 CLI；开发时根据 SDK 自己的包依赖定位，兼容 pnpm 的嵌套目录。 */
+async function selectCli(explicit: string | undefined, extensionPath: string): Promise<{ entry: string; mismatch?: string }> {
+  try {
+    return { entry: await findCli(explicit, extensionPath) };
+  } catch (error) {
+    if (!(error instanceof HarnessCliMismatchError) || !explicit) throw error;
+    try {
+      return { entry: await findCli(undefined, extensionPath), mismatch: error.message };
+    } catch {
+      throw error;
+    }
+  }
+}
+
 async function findCli(explicit: string | undefined, extensionPath: string): Promise<string> {
   const candidate = explicit ?? resolveInstalledCli(extensionPath);
   if (!candidate || !isFullyQualified(candidate)) {
     throw new Error(`未找到匹配的 Harness CLI ${sdkVersion}。请安装项目依赖，或设置 dshCode.harness.cliEntry 的绝对路径。`);
   }
 
+  let observedVersion: string | undefined;
   try {
     const entry = await realpath(candidate);
     const root = dirname(dirname(entry));
     const info: unknown = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+    if (info && typeof info === 'object' && 'version' in info && typeof info.version === 'string'
+      && /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(info.version) && info.version.length <= 40) {
+      observedVersion = info.version;
+    }
     if (matchesCli(info) && await isFile(entry)
       && await realpath(resolve(root, info.bin.dsh)) === entry) return entry;
   } catch {
     // 路径无效、版本不匹配及不可读均使用不暴露本机目录的提示。
   }
-  throw new Error(`Harness CLI 路径或版本不匹配，请指向 ${cliPackage}@${sdkVersion} 的 lib/bin.js。`);
+  const version = observedVersion ? `（检测到 ${observedVersion}）` : '';
+  throw new HarnessCliMismatchError(`Harness CLI 路径或版本不匹配${version}，请指向 ${cliPackage}@${sdkVersion} 的 lib/bin.js。`);
 }
 
 function resolveInstalledCli(extensionPath: string): string | undefined {

@@ -9,6 +9,8 @@ import {
   type WebviewToHostMessage,
 } from '../../shared/protocol/chat.ts';
 import { readExternalChatUrl, readWorkspaceChatLink } from '../../shared/protocol/chatLinks.ts';
+import { isToolApprovalId } from '../../shared/protocol/toolApproval.ts';
+import { readChatImageInputs } from '../chat/readChatImageInputs.ts';
 
 /**
  * 在宿主入口校验 Webview 消息，并构造只包含允许字段的新对象。
@@ -22,7 +24,6 @@ export function readChatRequest(value: unknown): WebviewToHostMessage | undefine
   switch (value.type) {
     case 'ready':
     case 'pickFiles':
-    case 'newSession':
     case 'configureApiKey':
       return { type: value.type };
     case 'submit': {
@@ -32,8 +33,22 @@ export function readChatRequest(value: unknown): WebviewToHostMessage | undefine
         return undefined;
       }
       const prompt = value.prompt.trim();
-      return prompt ? { type: 'submit', requestId: value.requestId, prompt } : undefined;
+      const hasImages = 'images' in value && value.images !== undefined;
+      const images = hasImages ? readChatImageInputs(value.images) : undefined;
+      if ((hasImages && !images) || (!prompt && !images?.length)) return undefined;
+      return { type: 'submit', requestId: value.requestId, prompt, ...(images?.length && { images }) };
     }
+    case 'newSession':
+      if ('requestId' in value && isMessageId(value.requestId)) {
+        return { type: 'newSession', requestId: value.requestId };
+      }
+      break;
+    case 'retry':
+      if ('requestId' in value && isMessageId(value.requestId)
+        && 'failedRequestId' in value && isMessageId(value.failedRequestId) && value.requestId !== value.failedRequestId) {
+        return { type: 'retry', requestId: value.requestId, failedRequestId: value.failedRequestId };
+      }
+      break;
     case 'removeFile':
     case 'openAttachment':
       if ('fileId' in value && isMessageId(value.fileId)) {
@@ -82,6 +97,12 @@ export function readChatRequest(value: unknown): WebviewToHostMessage | undefine
       if ('authorizationId' in value && isMessageId(value.authorizationId)
         && 'allow' in value && typeof value.allow === 'boolean') {
         return { type: 'decidePermission', authorizationId: value.authorizationId, allow: value.allow };
+      }
+      break;
+    case 'decideToolApproval':
+      if ('approvalId' in value && isToolApprovalId(value.approvalId)
+        && 'decision' in value && (value.decision === 'allow' || value.decision === 'deny')) {
+        return { type: 'decideToolApproval', approvalId: value.approvalId, decision: value.decision };
       }
       break;
   }

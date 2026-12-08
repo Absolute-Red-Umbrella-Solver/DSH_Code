@@ -1,5 +1,5 @@
-import { useRef, type FormEvent, type KeyboardEvent } from "react";
-import { ArrowUp, CircleAlert, LoaderCircle, Paperclip, Shield, Square } from "lucide-react";
+import { useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent } from "react";
+import { ArrowUp, CircleAlert, LoaderCircle, Paperclip, RotateCcw, Shield, Square } from "lucide-react";
 import {
   HARNESS_CHAT_MODELS,
   MAX_PROMPT_LENGTH,
@@ -7,6 +7,7 @@ import {
   type PermissionMode,
 } from "../../../shared/protocol/chat.ts";
 import { ChatAttachmentList } from "./ChatAttachmentList.tsx";
+import { ChatImageDraftList, ChatImagePicker } from "./ChatImages.tsx";
 import { ChatModelControls } from "./ChatModelControls.tsx";
 import { ChoiceMenu, type MenuOption } from "./ChoiceMenu.tsx";
 import { ContextUsageMeter } from "./ContextUsageMeter.tsx";
@@ -20,9 +21,9 @@ const PERMISSION_COPY: Record<PermissionMode, Omit<MenuOption<PermissionMode>, "
 };
 
 const MODEL_FILE_PERMISSIONS: Record<PermissionMode, string> = {
-  ask: "每次向模型发送文件文本前确认",
+  ask: "每次向模型发送所选文件的文本前确认",
   allow: "将所选文件的文本随消息发送给模型",
-  deny: "阻止发送文件文本",
+  deny: "阻止发送所选文件的文本",
 };
 
 interface ChatComposerProps {
@@ -35,7 +36,12 @@ interface ChatComposerProps {
  */
 export function ChatComposer({ chat }: ChatComposerProps) {
   const composing = useRef(false);
+  const [draggingImages, setDraggingImages] = useState(false);
   const runtime = chat.runtime;
+  const imageDraft = chat.imageDraft;
+  const canAddImages = chat.canConfigure && !imageDraft.loading;
+  const showImageHint = runtime === "harness" && !imageDraft.supported;
+  const imageError = showImageHint ? undefined : imageDraft.error;
   const catalogLimit = runtime === "harness"
     ? HARNESS_CHAT_MODELS.find((model) => model.id === chat.modelId)?.contextLimit
     : undefined;
@@ -49,7 +55,7 @@ export function ChatComposer({ chat }: ChatComposerProps) {
   const loadingText =
     chat.status === "initializing" ? "正在读取会话" :
     chat.stopping ? "正在停止" :
-    running ? "正在处理消息" :
+    running && !chat.toolApproval ? "正在处理消息" :
     pendingSend ? "正在发送" : undefined;
   const sendLabel = chat.stopping ? "正在停止" : running ? "停止生成" : "发送";
 
@@ -68,28 +74,94 @@ export function ChatComposer({ chat }: ChatComposerProps) {
     chat.submit();
   }
 
+  /** 拦截图片粘贴，带纯文本的剪贴板仍由文本框处理。 */
+  function pasteImages(event: ClipboardEvent<HTMLTextAreaElement>): void {
+    const images = Array.from(event.clipboardData.files).filter(({ type }) => type.startsWith("image/"));
+    if (!images.length) return;
+    if (!event.clipboardData.getData("text/plain")) event.preventDefault();
+    void imageDraft.addFiles(images);
+  }
+
+  function dragFilesOver(event: DragEvent<HTMLDivElement>): void {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    const allowed = canAddImages && imageDraft.supported;
+    event.dataTransfer.dropEffect = allowed ? "copy" : "none";
+    setDraggingImages(allowed);
+  }
+
+  function leaveFileDrop(event: DragEvent<HTMLDivElement>): void {
+    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+    setDraggingImages(false);
+  }
+
+  function dropFiles(event: DragEvent<HTMLDivElement>): void {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    setDraggingImages(false);
+    void imageDraft.addFiles(Array.from(event.dataTransfer.files));
+  }
+
   return (
     <form aria-label="聊天输入" className="chat-composer" onSubmit={submitForm}>
       {chat.error && (
-        <p className="chat-composer__error" role="alert"><CircleAlert aria-hidden="true" size={14} />{chat.error}</p>
+        <div className="chat-composer__error-row">
+          <p className="chat-composer__error" role="alert"><CircleAlert aria-hidden="true" size={14} />{chat.error}</p>
+          {chat.canRetry && (
+            <button
+              aria-label="重试上一次消息"
+              className="chat-icon-button chat-composer__retry"
+              onClick={chat.retry}
+              title="重试上一次消息"
+              type="button"
+            >
+              <RotateCcw aria-hidden="true" size={14} />
+            </button>
+          )}
+        </div>
       )}
-      {(loadingText || chat.stopped) && (
+      {imageError && (
+        <p className="chat-composer__error" role="alert">
+          <CircleAlert aria-hidden="true" size={14} />
+          {imageError}
+        </p>
+      )}
+      {(loadingText || chat.stopped || imageDraft.loading) && (
         <p className="chat-composer__status" role="status">
-          {loadingText
+          {loadingText || imageDraft.loading
             ? <LoaderCircle aria-hidden="true" className="chat-composer__spinner" size={13} />
             : <Square aria-hidden="true" size={12} />}
-          {loadingText ?? "已停止"}
+          {loadingText ?? (imageDraft.loading ? "正在读取图片" : "已停止")}
         </p>
       )}
       <div className="chat-composer__context-row">
-        <button className="chat-composer__attach" disabled={!chat.canConfigure} onClick={chat.pickFiles} type="button">
-          <Paperclip aria-hidden="true" size={14} />
-          引用文件
-        </button>
+        <div className="chat-composer__attachment-actions">
+          <button
+            aria-label="引用文件"
+            className="chat-composer__attach"
+            disabled={!chat.canConfigure}
+            onClick={chat.pickFiles}
+            title="引用文件"
+            type="button"
+          >
+            <Paperclip aria-hidden="true" size={14} />
+            <span className="chat-composer__attach-label">引用文件</span>
+          </button>
+          {runtime === "harness" && (
+            <ChatImagePicker addFiles={imageDraft.addFiles} enabled={canAddImages} supported={imageDraft.supported} />
+          )}
+        </div>
         <ContextUsageMeter catalogLimit={catalogLimit} context={chat.context} />
       </div>
+      {showImageHint && <p className="chat-composer__image-hint" role="status">当前模型不支持图片</p>}
       <ChatAttachmentList disabled={!chat.canConfigure} files={chat.attachments} open={chat.openAttachment} remove={chat.removeFile} />
-      <div className="chat-composer__input">
+      <ChatImageDraftList disabled={!chat.canConfigure} images={imageDraft.images} remove={imageDraft.removeImage} />
+      <div
+        className={`chat-composer__input${draggingImages ? " chat-composer__input--dragging" : ""}`}
+        onDragLeave={leaveFileDrop}
+        onDragOver={dragFilesOver}
+        onDrop={dropFiles}
+      >
         <label className="chat__sr-only" htmlFor="chat-prompt">消息</label>
         <textarea
           className="chat-composer__prompt"
@@ -99,6 +171,7 @@ export function ChatComposer({ chat }: ChatComposerProps) {
           onCompositionEnd={() => { composing.current = false; }}
           onCompositionStart={() => { composing.current = true; }}
           onKeyDown={handlePromptKey}
+          onPaste={pasteImages}
           placeholder="输入消息…"
           rows={3}
           value={chat.draft}
@@ -110,7 +183,7 @@ export function ChatComposer({ chat }: ChatComposerProps) {
               align="right"
               disabled={!chat.canConfigure}
               icon={Shield}
-              label="文件权限"
+              label="引用权限"
               onChange={chat.setPermission}
               options={permissionOptions}
               value={chat.permissionMode}

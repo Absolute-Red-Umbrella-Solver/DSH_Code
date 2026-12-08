@@ -4,7 +4,9 @@ import { mkdtemp, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { ChatConversation } from '../src/extension/chat/ChatConversation.ts';
 import { HarnessConversationRunner } from '../src/extension/harness/HarnessConversationRunner.ts';
+import { HarnessCliMismatchError } from '../src/extension/harness/readHarnessLaunch.ts';
 
 const originalEnvironment = {
   SystemRoot: process.env.SystemRoot,
@@ -87,5 +89,28 @@ test('发送前重新核对凭据变化，已失效绑定与新会话正确分�
   assert.equal(accepted, 2);
   assert.equal(runner.resumableSession?.sessionId, 'new-session');
   assert.notEqual(runner.resumableSession?.credentialIdentity, restored.credentialIdentity);
+  await runner.dispose();
+});
+
+test('没有任何匹配 CLI 时切换到有明确标记的本地演示，并丢弃旧 SDK 绑定', async () => {
+  let readCredentials = 0;
+  const runner = new HarnessConversationRunner(async () => {
+    throw new HarnessCliMismatchError('Harness CLI 版本不匹配（检测到 0.0.0）。');
+  }, async () => {
+    readCredentials++;
+    return originalEnvironment;
+  });
+  assert.equal(await runner.adoptSession(restored), true);
+  const conversation = new ChatConversation(runner.run, { runtime: 'harness' });
+  await conversation.submit('cli-mismatch', 'fixture', () => {});
+  const state = conversation.snapshot;
+  assert.equal(state.status, 'idle');
+  assert.equal(state.toolScope?.mode, 'isolated');
+  assert.match(state.toolScope.reason, /0\.0\.0.*本地演示/);
+  const reply = state.messages.at(-1);
+  assert.equal(reply?.role, 'assistant');
+  assert.equal(reply?.demo, true);
+  assert.equal(runner.resumableSession, undefined);
+  assert.equal(readCredentials, 1, '本轮离线回复不再读取凭据。');
   await runner.dispose();
 });

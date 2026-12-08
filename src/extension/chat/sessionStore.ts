@@ -11,7 +11,11 @@ import {
   type ChatMessage,
   type ChatRuntime,
   type ChatState,
+  type ChatTokenUsage,
 } from '../../shared/protocol/chat.ts';
+import { readChatImageLabels } from '../../shared/protocol/chatImages.ts';
+import { readChatTokenUsage } from '../../shared/protocol/chatUsage.ts';
+import { MAX_TURN_ACTIVITIES, readChatActivity } from '../../shared/protocol/toolActivity.ts';
 
 const VERSION = 1;
 const SAVE_DELAY_MS = 200;
@@ -20,7 +24,9 @@ const MAX_BYTES = 4 * 1024 * 1024;
 const MAX_LABEL_LENGTH = 32_768;
 
 /** 跨窗口恢复所需的展示数据。引用只保留当时的标签。 */
-export type ChatTranscript = Pick<ChatState, 'runtime' | 'modelId' | 'reasoningEffort' | 'messages' | 'contextResetAt'>;
+export type ChatTranscript = Pick<ChatState, 'runtime' | 'modelId' | 'reasoningEffort' | 'messages' | 'contextResetAt'> & {
+  readonly sessionUsage?: ChatTokenUsage;
+};
 
 export type StoredChatSession = ChatTranscript & {
   readonly runtimeSession?: { readonly sessionId: string; readonly credentialIdentity: string };
@@ -135,13 +141,14 @@ function isMissing(error: unknown): boolean {
 
 /** 按实际 JSON 字节保留最近的完整消息，并在保留范围内移动上下文分隔线。 */
 function serializeRecord(session: StoredChatSession): string {
-  const { runtime, modelId, reasoningEffort, messages, contextResetAt, runtimeSession } = session;
+  const { runtime, modelId, reasoningEffort, messages, contextResetAt, runtimeSession, sessionUsage } = session;
   const header = {
     version: VERSION,
     updatedAt: Date.now(),
     runtime,
     modelId,
     reasoningEffort,
+    sessionUsage: runtime === 'harness' ? readChatTokenUsage(sessionUsage) : undefined,
     runtimeSession: runtimeSession && {
       sessionId: runtimeSession.sessionId,
       credentialIdentity: runtimeSession.credentialIdentity,
@@ -189,7 +196,12 @@ function readRecord(value: unknown, runtime: ChatRuntime): StoredChatSession | u
   }
   const runtimeSession = readRuntimeSession(value.runtimeSession);
   if (value.runtimeSession !== undefined && (!runtimeSession || runtime !== 'harness')) return;
-  return { runtime, modelId: model.id, reasoningEffort, messages, contextResetAt, runtimeSession };
+  const sessionUsage = readChatTokenUsage(value.sessionUsage);
+  if (value.sessionUsage !== undefined && (!sessionUsage || runtime !== 'harness')) return;
+  return {
+    runtime, modelId: model.id, reasoningEffort, messages, contextResetAt, runtimeSession,
+    ...(sessionUsage && { sessionUsage }),
+  };
 }
 
 function readRuntimeSession(value: unknown): StoredChatSession['runtimeSession'] {
@@ -206,7 +218,27 @@ function readMessage(value: unknown): ChatMessage | undefined {
     || (value.demo !== undefined && value.demo !== true)) return;
   const files = readLabels(value.files);
   if (value.files !== undefined && !files) return;
-  return { role: value.role, content: value.content, demo: value.demo, files };
+  const images = readChatImageLabels(value.images);
+  if (value.images !== undefined && (!images || value.role !== 'user')) return;
+  const activities = readActivities(value.activities);
+  if (value.activities !== undefined && (!activities || value.role !== 'user')) return;
+  return {
+    role: value.role, content: value.content, demo: value.demo, files,
+    ...(images?.length && { images }),
+    ...(activities?.length && { activities }),
+  };
+}
+
+/** 工具仅保留已结算的展示数据。重载后不会出现失去执行器的进行中卡片。 */
+function readActivities(value: unknown): ChatMessage['activities'] {
+  if (!Array.isArray(value) || value.length > MAX_TURN_ACTIVITIES) return;
+  const activities = [];
+  for (const item of value) {
+    const activity = readChatActivity(item);
+    if (!activity) return;
+    if (activity.status !== 'running') activities.push(activity);
+  }
+  return activities;
 }
 
 function readLabels(value: unknown): ChatAttachment[] | undefined {

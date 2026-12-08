@@ -25,6 +25,16 @@ const bundles = await Promise.all([
     metafile: true,
   }),
   build({
+    entryPoints: ['src/extension/harness/workspace/workspaceToolsPlugin.ts'],
+    outfile: 'dist/harness-workspace-tools.mjs',
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node24',
+    sourcemap: true,
+    metafile: true,
+  }),
+  build({
     entryPoints: ['src/webview/main.tsx'],
     outdir: 'dist/webview',
     bundle: true,

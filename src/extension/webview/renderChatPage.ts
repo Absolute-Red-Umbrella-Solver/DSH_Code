@@ -14,7 +14,7 @@ export function renderChatPage(webview: Webview, assetsRoot: Uri): string {
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${webview.cspSource}; style-src ${webview.cspSource};">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${webview.cspSource}; style-src ${webview.cspSource}; img-src data:;">
     <title>DSH Code</title>
     <link rel="stylesheet" href="${style}">
   </head>

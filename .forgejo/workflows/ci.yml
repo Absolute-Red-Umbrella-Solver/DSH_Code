@@ -1,0 +1,27 @@
+name: DSH Code CI
+
+on: [push, pull_request]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: https://data.forgejo.org/actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '>=24.9 <25'
+      - name: Install
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm test:harness
+        env:
+          DSH_CODE_CLI_ENTRY: ''
+          DEEPSEEK_API_KEY: ''
+          DEEPSEEK_BASE_URL: ''

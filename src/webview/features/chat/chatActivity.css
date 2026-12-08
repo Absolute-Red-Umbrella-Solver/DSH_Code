@@ -1,0 +1,130 @@
+.chat-activity-timeline {
+  min-width: 0;
+  margin: 7px 0 9px 9px;
+  padding-left: 8px;
+  border-left: 1px solid var(--dsh-border);
+}
+
+.chat-activity-timeline__items, .chat-activity__files {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chat-activity-timeline__items > li {
+  min-width: 0;
+}
+
+.chat-activity {
+  border: 1px solid var(--dsh-border);
+  border-radius: 5px;
+  color: var(--dsh-muted);
+  font-size: 11px;
+}
+
+.chat-activity--failed {
+  border-color: var(--vscode-inputValidation-errorBorder, #bc3c36);
+}
+
+.chat-activity__summary {
+  display: grid;
+  grid-template-columns: 12px 13px minmax(0, 1fr) 13px;
+  align-items: center;
+  gap: 5px;
+  min-height: 25px;
+  padding: 3px 5px;
+  border-radius: 4px;
+  list-style: none;
+  cursor: pointer;
+}
+
+.chat-activity__summary::-webkit-details-marker {
+  display: none;
+}
+
+.chat-activity__summary:hover {
+  background: var(--dsh-hover);
+}
+
+.chat-activity__summary:focus-visible {
+  outline: 1px solid var(--dsh-focus);
+  outline-offset: -1px;
+}
+
+.chat-activity__summary-text {
+  overflow: hidden;
+  color: var(--dsh-fg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-activity[open] .chat-activity__summary-text {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.chat-activity[open] .chat-activity__toggle {
+  transform: rotate(90deg);
+}
+
+.chat-activity__summary .chat-activity__status {
+  display: grid;
+  place-items: center;
+  width: 13px;
+  height: 13px;
+}
+
+.chat-activity--running .chat-activity__status {
+  color: var(--dsh-accent);
+}
+
+.chat-activity--running .chat-activity__status svg {
+  animation: chat-activity-spin 1s linear infinite;
+}
+
+.chat-activity--succeeded .chat-activity__status {
+  color: var(--vscode-testing-iconPassed, #287245);
+}
+
+.chat-activity--failed .chat-activity__status, .chat-activity--failed .chat-activity__reason {
+  color: var(--vscode-errorForeground, #b6241b);
+}
+
+.chat-activity__detail {
+  display: grid;
+  gap: 4px;
+  padding: 4px 7px 6px;
+  border-top: 1px solid var(--dsh-border);
+  overflow-wrap: anywhere;
+}
+
+.chat-activity__metadata {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
+.chat-activity__reason {
+  margin: 0;
+}
+
+.chat-activity__files {
+  gap: 1px;
+  color: var(--dsh-fg);
+}
+
+.chat-activity__files code {
+  font-family: var(--vscode-editor-font-family, monospace);
+}
+
+@keyframes chat-activity-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-activity--running .chat-activity__status svg {
+    animation: none;
+  }
+}

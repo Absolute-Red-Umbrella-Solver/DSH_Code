@@ -113,6 +113,33 @@ body {
   font-size: 11px;
 }
 
+.chat__tool-scope {
+  display: grid;
+  flex: 0 0 auto;
+  grid-template-columns: 13px minmax(0, 1fr);
+  align-items: start;
+  gap: 6px;
+  min-height: 25px;
+  padding: 4px 11px;
+  border-bottom: 1px solid var(--dsh-border);
+  color: var(--dsh-muted);
+  font-size: 11px;
+}
+
+.chat__tool-scope svg {
+  margin-top: 2px;
+}
+
+.chat__tool-scope--workspace span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat__tool-scope--isolated span {
+  overflow-wrap: anywhere;
+}
+
 .chat-icon-button {
   display: inline-grid;
   flex: 0 0 auto;
@@ -354,7 +381,7 @@ body {
 }
 
 @media (max-width: 225px) {
-  .chat__header, .chat__history, .chat__dock {
+  .chat__header, .chat__history, .chat__dock, .chat__tool-scope {
     padding-inline: 8px;
   }
 }

@@ -62,6 +62,26 @@ test('重启后恢复模型、消息和附件标签，只落盘白名单字段',
   assert.equal(await new ChatSessionStore(directory, 'demo').load(), undefined);
 });
 
+test('图片历史只保存标签，已上报累计用量可在重载后读回', async (t) => {
+  const { path, store } = await fixture(t);
+  const image = { id: 'image-1', name: '截图.png' };
+  const sessionUsage = { inputTokens: 3, outputTokens: 6, cacheReadTokens: 11, cacheWriteTokens: 2 };
+  const usageWithExtras = { ...sessionUsage, provider: 'fixture-private' };
+  const imageWithData = { ...image, data: 'fixture-private', mimeType: 'image/png' };
+  store.save({
+    ...session,
+    sessionUsage: usageWithExtras,
+    messages: [{ role: 'user', content: '', images: [imageWithData] }],
+  });
+  await store.flush();
+
+  const raw = await readFile(path, 'utf8');
+  assert.doesNotMatch(raw, /fixture-private|image\/png/u);
+  const restored = await store.load();
+  assert.deepEqual(restored?.sessionUsage, sessionUsage);
+  assert.deepEqual(restored?.messages[0]?.images, [image]);
+});
+
 test('多次写入按顺序替换，合并更新和清除操作不会恢复旧记录', async (t) => {
   const { directory, store } = await fixture(t);
   store.save(session);
@@ -80,6 +100,24 @@ test('多次写入按顺序替换，合并更新和清除操作不会恢复旧�
   assert.equal(await store.load(), undefined);
 });
 
+test('活动记录只保留已结束的展示字段，重载不出现进行中卡片', async (t) => {
+  const { path, store } = await fixture(t);
+  const done = {
+    id: 'read-1', tool: 'read', status: 'succeeded', summary: '读取 1 个文件', files: ['src/main.ts'], durationMs: 61,
+  } as const;
+  const metadata = { ...done, output: 'fixture-private-tool-output' };
+  store.save({
+    ...session,
+    messages: [{
+      role: 'user', content: '入口位置',
+      activities: [metadata, { id: 'search-1', tool: 'grep', status: 'running', summary: '查找入口' }],
+    }],
+  });
+  await store.flush();
+  assert.doesNotMatch(await readFile(path, 'utf8'), /fixture-private|search-1/u);
+  assert.deepEqual((await store.load())?.messages[0]?.activities, [done]);
+});
+
 test('拒绝损坏或越界的本地记录', async (t) => {
   const { path, store } = await fixture(t);
   const valid = { version: 1, updatedAt: 1, ...session };
@@ -93,6 +131,7 @@ test('拒绝损坏或越界的本地记录', async (t) => {
     JSON.stringify({ ...valid, reasoningEffort: 'unknown' }),
     JSON.stringify({ ...valid, contextResetAt: 0 }),
     JSON.stringify({ ...valid, contextResetAt: 2 }),
+    JSON.stringify({ ...valid, sessionUsage: { inputTokens: -1, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
     JSON.stringify({ ...valid, runtimeSession: { ...binding, sessionId: '../other' } }),
     JSON.stringify({ ...valid, runtimeSession: { ...binding, credentialIdentity: 'invalid' } }),
     JSON.stringify({ ...valid, messages: [{ role: 'system', content: 'fixture' }] }),

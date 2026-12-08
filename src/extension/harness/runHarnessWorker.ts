@@ -1,4 +1,10 @@
 import { fork } from 'node:child_process';
+import type { ChatActivity } from '../../shared/protocol/chat.ts';
+import { readChatActivity } from '../../shared/protocol/toolActivity.ts';
+import {
+  isToolApprovalOutcome, readToolApprovalRequest, type ToolApprovalOutcome, type ToolApprovalRequest,
+} from '../../shared/protocol/toolApproval.ts';
+import type { HarnessDiagnostics } from './harnessDiagnostics.ts';
 import type { HarnessLaunch } from './readHarnessLaunch.ts';
 import type { HarnessWorkerCommand, HarnessWorkerMessage, HarnessWorkerReply, HarnessWorkerRequest } from './workerProtocol.ts';
 
@@ -7,11 +13,15 @@ const TURN_TIMEOUT_MS = 180_000;
 const SHUTDOWN_GRACE_MS = 20_000;
 const CANCELLED = 'Harness 工作进程已取消。';
 const SHUTDOWN_UNCONFIRMED = '停止时未能确认 Harness 子进程已退出。';
-type WorkerTurn = Pick<HarnessWorkerRequest, 'modelId' | 'reasoningEffort' | 'prompt' | 'sessionId'>;
+type WorkerTurn = Pick<HarnessWorkerRequest, 'modelId' | 'reasoningEffort' | 'prompt' | 'images' | 'sessionId'>;
 type WorkerOptions = {
   readonly env?: NodeJS.ProcessEnv;
   readonly onAccepted: (sessionId: string) => void;
+  readonly onActivity?: (activity: ChatActivity) => void;
+  readonly onApproval?: (request: ToolApprovalRequest, decide: (outcome: ToolApprovalOutcome) => void) => void;
+  readonly onApprovalClosed?: (id: string) => void;
   readonly signal?: AbortSignal;
+  readonly diagnostics?: HarnessDiagnostics;
 };
 
 /**
@@ -23,23 +33,26 @@ type WorkerOptions = {
 export async function runHarnessWorker(
   launch: HarnessLaunch,
   turn: WorkerTurn,
-  { env = process.env, onAccepted, signal }: WorkerOptions,
+  { env = process.env, onAccepted, onActivity, onApproval, onApprovalClosed, signal, diagnostics }: WorkerOptions,
 ): Promise<HarnessWorkerReply> {
   if (signal?.aborted) return { ok: false, error: CANCELLED };
   if (!env.DEEPSEEK_API_KEY?.trim()) {
     return { ok: false, error: '请在侧栏设置 DeepSeek API Key，或在启动 VS Code 前设置 DEEPSEEK_API_KEY。' };
   }
 
-  const { nodeExecutable, workerEntry, cwd, dshHome, cliEntry } = launch;
-  const request: HarnessWorkerRequest = { ...turn, cwd, dshHome, cliEntry };
+  const { nodeExecutable, workerEntry, cwd, dshHome, cliEntry, processCwd, workspacePlugin, workspaceWrite } = launch;
+  const request: HarnessWorkerRequest = { ...turn, cwd, dshHome, cliEntry, processCwd, workspacePlugin, workspaceWrite };
+  const workerEnv = pickWorkerEnv(env);
+  diagnostics?.recordLaunch(launch);
   const child = fork(workerEntry, [], {
-    cwd,
+    cwd: processCwd ?? cwd,
     execPath: nodeExecutable,
     execArgv: [],
-    env: pickWorkerEnv(env),
-    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    env: workerEnv,
+    stdio: ['ignore', 'ignore', diagnostics ? 'pipe' : 'ignore', 'ipc'],
     windowsHide: true,
   });
+  if (child.stderr) diagnostics?.captureStderr(child.stderr, workerEnv);
 
   return new Promise<HarnessWorkerReply>((resolve) => {
     let sessionId: string | undefined;
@@ -47,6 +60,36 @@ export async function runHarnessWorker(
     let stopReason: string | undefined;
     let forceStop: NodeJS.Timeout | undefined;
     let closed = false;
+    let pendingApproval: ToolApprovalRequest | undefined;
+    let approvalAnswered = false;
+
+    function closeApproval(outcome: ToolApprovalOutcome): void {
+      const pending = pendingApproval;
+      if (!pending) return;
+      pendingApproval = undefined;
+      diagnostics?.recordApproval(pending.toolName, outcome);
+      onApprovalClosed?.(pending.id);
+    }
+
+    function receiveApproval(approval: ToolApprovalRequest): void {
+      if (pendingApproval || stopReason || !child.connected) return;
+      pendingApproval = approval;
+      approvalAnswered = false;
+      const decide = (outcome: ToolApprovalOutcome) => {
+        if (pendingApproval !== approval || approvalAnswered || !child.connected || stopReason) return;
+        approvalAnswered = true;
+        const command: HarnessWorkerCommand = {
+          type: 'approvalDecision',
+          id: approval.id,
+          outcome: signal?.aborted ? 'cancelled' : Date.now() >= approval.expiresAt ? 'rejected' : outcome,
+        };
+        child.send(command, (error) => {
+          if (error) stop('无法将审批结果发送给 Harness 工作进程。');
+        });
+      };
+      if (onApproval) onApproval(approval, decide);
+      else decide('rejected');
+    }
 
     function stop(reason: string, preserveReceipts = false): void {
       if (closed || stopReason) return;
@@ -73,6 +116,25 @@ export async function runHarnessWorker(
     child.on('message', (message: HarnessWorkerMessage) => {
       if (!message || typeof message !== 'object') return;
       if ('type' in message) {
+        if (message.type === 'activity') {
+          if (!workspacePlugin || stopReason || signal?.aborted || !onActivity) return;
+          const activity = readChatActivity(message.activity);
+          if (activity) onActivity(activity);
+          return;
+        }
+        if (message.type === 'approval') {
+          if (workspaceWrite && workspacePlugin && typeof message.sessionId === 'string' && message.sessionId
+            && (sessionId === undefined || sessionId === message.sessionId)) {
+            const approval = readToolApprovalRequest(message.request);
+            if (approval) receiveApproval(approval);
+          }
+          return;
+        }
+        if (message.type === 'approvalResolved') {
+          if (pendingApproval?.id === message.id && pendingApproval.toolName === message.toolName
+            && isToolApprovalOutcome(message.outcome)) closeApproval(message.outcome);
+          return;
+        }
         if (message.type !== 'accepted' || typeof message.sessionId !== 'string'
           || !message.sessionId || sessionId !== undefined) return;
         sessionId = message.sessionId;
@@ -83,6 +145,7 @@ export async function runHarnessWorker(
     });
     child.once('close', (code) => {
       closed = true;
+      closeApproval('cancelled');
       clearTimeout(deadline);
       clearTimeout(forceStop);
       signal?.removeEventListener('abort', abort);
@@ -100,6 +163,8 @@ export async function runHarnessWorker(
           shutdownFailed: shutdownFailed ? true : undefined,
           sessionId: acknowledged,
           accepted: acknowledged ? true : undefined,
+          ...(reply?.usage && { usage: reply.usage }),
+          ...(reply?.modelContext && { modelContext: reply.modelContext }),
         });
       }
     });

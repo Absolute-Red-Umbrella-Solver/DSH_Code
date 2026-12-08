@@ -2,6 +2,49 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readChatRequest } from '../src/extension/webview/readChatRequest.ts';
 import { MAX_CLIPBOARD_TEXT_LENGTH, MAX_PROMPT_LENGTH } from '../src/shared/protocol/chat.ts';
+import { MAX_CHAT_IMAGE_BYTES, type ChatImageInput } from '../src/shared/protocol/chatImages.ts';
+
+const PNG: ChatImageInput = {
+  type: 'image', id: 'image-1', name: '报错.png', mimeType: 'image/png',
+  data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4IcQFAAKKAOXfRqfmAAAAAElFTkSuQmCC',
+};
+
+test('宿主接受纯图片提问，只保留允许的图片字段', () => {
+  const request = { type: 'submit', requestId: 'turn-picture', prompt: '', images: [PNG] };
+  assert.deepEqual(readChatRequest({
+    ...request, prompt: ' \n', images: [{ ...PNG, path: 'ignored', extra: true }],
+  }), request);
+
+  const images = [PNG, { ...PNG, id: 'image-2' }, { ...PNG, id: 'image-3' }];
+  assert.deepEqual(readChatRequest({ ...request, images }), { ...request, images });
+  for (const invalid of [
+    [],
+    [...images, { ...PNG, id: 'image-4' }],
+    [PNG, PNG],
+    [{ ...PNG, name: '../image.png' }],
+    [{ ...PNG, mimeType: 'image/svg+xml' }],
+    [{ ...PNG, mimeType: 'image/jpeg' }],
+    [{ ...PNG, data: `${PNG.data.slice(0, -4)}    ` }],
+    [{ ...PNG, data: 'a'.repeat(PNG.data.length) }],
+  ]) {
+    assert.equal(readChatRequest({ ...request, images: invalid }), undefined);
+  }
+});
+
+test('图片大小按实际解码字节校验，2 MiB 可提交，额外一个字节拒收', () => {
+  // 此处测试协议的字节上限，完整编码由 SDK 验证。
+  const encodedPngWithLength = (size: number) => {
+    const image = Buffer.alloc(size);
+    Buffer.from(PNG.data, 'base64').copy(image);
+    return { ...PNG, data: image.toString('base64') };
+  };
+  const request = { type: 'submit', requestId: 'turn-picture', prompt: '查看图片' };
+  const atLimit = { ...request, images: [encodedPngWithLength(MAX_CHAT_IMAGE_BYTES)] };
+  assert.deepEqual(readChatRequest(atLimit), atLimit);
+  assert.equal(readChatRequest({
+    ...request, images: [encodedPngWithLength(MAX_CHAT_IMAGE_BYTES + 1)],
+  }), undefined);
+});
 
 test('握手与文本请求仅保留协议允许的字段', () => {
   assert.deepEqual(readChatRequest({ type: 'ready', extra: true }), { type: 'ready' });
@@ -70,6 +113,22 @@ test('停止请求必须携带有效的轮次标识', () => {
   );
   assert.equal(readChatRequest({ type: 'cancel' }), undefined);
   assert.equal(readChatRequest({ type: 'cancel', requestId: '../old-turn' }), undefined);
+});
+
+test('工具审批只接受请求标识和一次性允许或拒绝', () => {
+  const decision = { type: 'decideToolApproval', approvalId: 'approval-fixture', decision: 'allow' };
+  assert.deepEqual(readChatRequest({ ...decision, path: '../unused', decisionId: 'unused' }), decision);
+  assert.deepEqual(readChatRequest({ ...decision, decision: 'deny' }), { ...decision, decision: 'deny' });
+  assert.equal(readChatRequest({ ...decision, decision: 'always' }), undefined);
+  assert.equal(readChatRequest({ ...decision, approvalId: '../outside' }), undefined);
+});
+test('新建会话和重试校验请求标识，重试不接受界面替换的输入', () => {
+  const reset = { type: 'newSession', requestId: 'reset-1' };
+  const retry = { type: 'retry', requestId: 'turn-2', failedRequestId: 'turn-1' };
+  assert.deepEqual(readChatRequest({ ...reset, prompt: 'ignored' }), reset);
+  assert.deepEqual(readChatRequest({ ...retry, prompt: 'ignored', images: [PNG] }), retry);
+  assert.equal(readChatRequest({ type: 'newSession' }), undefined);
+  assert.equal(readChatRequest({ ...retry, failedRequestId: '../turn' }), undefined);
 });
 
 test('回复中的外链和路径都必须经宿主校验', () => {

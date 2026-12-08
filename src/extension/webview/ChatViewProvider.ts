@@ -89,15 +89,27 @@ export class ChatViewProvider implements WebviewViewProvider {
     }
   }
 
-  /** 将已校验的请求路由给宿主会话。未识别的请求只会收到当前快照。 */
+  /** 将已校验的请求路由给宿主会话，忽略未知消息。 */
   private async handleMessage(raw: unknown): Promise<void> {
     const request = readChatRequest(raw);
-    switch (request?.type) {
+    if (!request) return;
+    switch (request.type) {
+      case 'ready':
+        this.post({ type: 'ready', capabilities: { toolActivity: this.conversation.snapshot.runtime === 'harness' } });
+        break;
       case 'submit':
-        await this.conversation.submit(request.requestId, request.prompt, () => this.publishState());
+        await this.conversation.submit(request.requestId, request.prompt,
+          () => this.publishState(), (update) => this.post(update), request.images);
+        return;
+      case 'retry':
+        await this.conversation.retry(request.requestId, request.failedRequestId,
+          () => this.publishState(), (update) => this.post(update));
         return;
       case 'decidePermission':
         await this.conversation.decidePermission(request.authorizationId, request.allow, () => this.publishState());
+        return;
+      case 'decideToolApproval':
+        this.conversation.decideToolApproval(request.approvalId, request.decision, () => this.publishState());
         return;
       case 'cancel':
         this.conversation.cancel(request.requestId, () => this.publishState());
@@ -142,9 +154,13 @@ export class ChatViewProvider implements WebviewViewProvider {
       case 'setPermission':
         this.conversation.setPermission(request.mode);
         break;
-      case 'newSession':
-        if (this.conversation.startNewSession()) this.sessionVersion += 1;
-        break;
+      case 'newSession': {
+        const accepted = this.conversation.startNewSession();
+        if (accepted) this.sessionVersion += 1;
+        this.publishState();
+        this.post({ type: 'newSessionResult', requestId: request.requestId, accepted });
+        return;
+      }
     }
     this.publishState();
   }
@@ -191,7 +207,7 @@ export class ChatViewProvider implements WebviewViewProvider {
   }
 
   /** 向当前视图发送会话快照。视图隐藏或销毁后会在下次握手时重新同步。 */
-  private publishState(): void {
+  publishState(): void {
     this.post({ type: 'state', state: this.conversation.snapshot });
   }
 

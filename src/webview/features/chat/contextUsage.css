@@ -1,0 +1,83 @@
+.chat-context.chat-context--detailed {
+  position: relative;
+  display: block;
+  min-width: 0;
+}
+
+.chat-context__summary {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  border-radius: 4px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.chat-context__summary::-webkit-details-marker {
+  display: none;
+}
+
+.chat-context__summary:focus-visible {
+  outline: 1px solid var(--dsh-focus);
+  outline-offset: 2px;
+}
+
+.chat-context__window, .chat-context__totals {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  column-gap: 4px;
+}
+
+.chat-context__totals > span {
+  white-space: nowrap;
+}
+
+.chat-context--detailed[open] .chat-context__toggle {
+  transform: rotate(180deg);
+}
+
+.chat-context__details {
+  position: absolute;
+  z-index: 2;
+  right: 0;
+  bottom: calc(100% + 6px);
+  width: min(240px, calc(100vw - 22px));
+  max-height: min(250px, 56vh);
+  padding: 7px 9px;
+  overflow: auto;
+  border: 1px solid var(--vscode-menu-border, var(--dsh-border));
+  border-radius: 7px;
+  background: var(--vscode-menu-background, var(--dsh-surface));
+  color: var(--vscode-menu-foreground, var(--dsh-fg));
+  box-shadow: 0 5px 14px var(--vscode-widget-shadow, #161d3026);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.chat-context__details > p {
+  margin: 0;
+}
+
+.chat-context__breakdown {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  gap: 2px 6px;
+  margin: 6px 0 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--dsh-border);
+}
+
+.chat-context__metric {
+  display: contents;
+}
+
+.chat-context__breakdown > dt:first-child, .chat-context__breakdown > dd:nth-child(2) {
+  font-weight: 600;
+}
+
+.chat-context__breakdown dd {
+  margin: 0;
+  text-align: end;
+}

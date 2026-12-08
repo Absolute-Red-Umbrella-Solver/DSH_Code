@@ -1,23 +1,36 @@
 import { validatedSessionEvent, type NotificationSubscription } from '@deepseek-ai/dsh-sdk-client';
-import type { HarnessWorkerModelContext, HarnessWorkerReply } from './workerProtocol.ts';
+import {
+  addChatTokenUsage, readChatTokenUsage, totalChatInputTokens, type ChatTokenUsage,
+} from '../../shared/protocol/chatUsage.ts';
+import type { HarnessWorkerModelContext, HarnessWorkerReply, HarnessWorkerUsage } from './workerProtocol.ts';
 
 type SessionEvent = ReturnType<typeof validatedSessionEvent>;
 type TurnEndReason = Extract<SessionEvent, { type: 'turn/end' }>['data']['reason'];
-type TokenUsage = Extract<SessionEvent, { type: 'assistant/message' }>['data']['usage'];
 
-/** 消化当前会话的通知，提取最后一条回复及与其对应的用量。 */
-export function readHarnessTurn(subscription: NotificationSubscription, sessionId: string): HarnessWorkerReply {
+/** 提取最后一条回复，以及根会话本轮所有已上报的模型请求用量。 */
+export function readHarnessTurn(
+  subscription: Pick<NotificationSubscription, 'tryNext'>, sessionId: string,
+): HarnessWorkerReply {
   let answer = '';
   let usedTokens: number | undefined;
+  let turn: ChatTokenUsage | undefined;
+  let usageOverflow = false;
   let modelContext: HarnessWorkerModelContext | undefined;
   let reason: TurnEndReason | undefined;
 
   for (let next = subscription.tryNext(); next; next = subscription.tryNext()) {
     if (next.method !== 'session.event' || next.params.sessionId !== sessionId) continue;
     const event = validatedSessionEvent(next.params.event);
-    if (event.type === 'assistant/message') {
-      answer = readAssistantText(event.data.message.content);
-      usedTokens = countModelInput(event.data.usage);
+    if (event.type === 'assistant/message' || event.type === 'assistant/attempt') {
+      if (event.type === 'assistant/message') answer = readAssistantText(event.data.message.content);
+      const usage = event.type === 'assistant/message'
+        ? readSdkUsage(event.data.usage)
+        : readAttemptUsage(event.data?.stream);
+      usedTokens = usage && totalChatInputTokens(usage);
+      if (usage && !usageOverflow) {
+        turn = addChatTokenUsage(turn, usage);
+        usageOverflow = turn === undefined;
+      }
     } else if (event.type === 'request/context') {
       const { provider, model, contextWindow } = event.data;
       if (typeof provider === 'string' && typeof model === 'string') {
@@ -34,13 +47,15 @@ export function readHarnessTurn(subscription: NotificationSubscription, sessionI
     }
   }
 
+  const usage: HarnessWorkerUsage | undefined = usedTokens === undefined && turn === undefined
+    ? undefined
+    : { usedTokens, turn };
   if (reason?.kind === 'max-tokens' && answer.trim()) {
     answer += '\n\n本轮回复已达到输出上限。';
   } else if (reason?.kind !== 'completed' || !answer.trim()) {
-    return { ok: false, accepted: true, error: describeTurnFailure(reason), sessionId };
+    return { ok: false, accepted: true, error: describeTurnFailure(reason), sessionId, usage, modelContext };
   }
 
-  const usage = usedTokens !== undefined ? { usedTokens } : undefined;
   return { ok: true, answer, sessionId, usage, modelContext };
 }
 
@@ -56,13 +71,20 @@ function readAssistantText(content: readonly unknown[]): string {
   return text.join('');
 }
 
-/** SDK 把未缓存输入和缓存读写单列，合计才是该请求的完整输入量。 */
-function countModelInput(usage: TokenUsage): number | undefined {
-  if (!usage) return undefined;
-  const counts = [usage.inputTokens, usage.cacheReadTokens ?? 0, usage.cacheWriteTokens ?? 0];
-  if (counts.some((count) => !Number.isSafeInteger(count) || count < 0)) return undefined;
-  const total = counts.reduce((sum, count) => sum + count, 0);
-  return Number.isSafeInteger(total) ? total : undefined;
+/** 锁定版 SDK 在没有缓存计数时以零计入该模型请求，缺失整份上报时仍保留未知状态。 */
+function readSdkUsage(value: unknown): ChatTokenUsage | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const { inputTokens, outputTokens, cacheReadTokens = 0, cacheWriteTokens = 0 } = value as Record<string, unknown>;
+  return readChatTokenUsage({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
+}
+
+/** 失败尝试只在流中留下用量，每项快照都是本次请求的累计值。 */
+function readAttemptUsage(stream: unknown): ChatTokenUsage | undefined {
+  if (!Array.isArray(stream)) return;
+  for (let index = stream.length - 1; index >= 0; index -= 1) {
+    const record = stream[index];
+    if (record?.type === 'chunk' && record.chunk?.type === 'usage') return readSdkUsage(record.chunk.usage);
+  }
 }
 
 /** 将 SDK 的错误码映射为提示，避免把原始诊断或模型地址交给 Webview。 */

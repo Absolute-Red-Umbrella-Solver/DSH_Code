@@ -1,22 +1,34 @@
-import type { ReasoningEffort } from '../../shared/protocol/chat.ts';
+import type { ChatActivity, ChatImageInput, ChatTokenUsage, ReasoningEffort } from '../../shared/protocol/chat.ts';
+import type { ToolApprovalOutcome, ToolApprovalRequest, WriteToolName } from '../../shared/protocol/toolApproval.ts';
 
 /** 扩展宿主与 SDK 工作进程之间的私有 IPC 数据。 */
 export type HarnessWorkerRequest = {
   readonly cwd: string;
+  readonly processCwd?: string;
+  readonly workspacePlugin?: string;
+  readonly workspaceWrite?: true;
   readonly cliEntry: string;
   readonly dshHome: string;
   readonly modelId: string;
   readonly reasoningEffort?: ReasoningEffort;
   readonly prompt: string;
+  readonly images?: readonly ChatImageInput[];
   readonly sessionId?: string;
 };
 
-/** 保持 IPC 连通地请求关闭当前一轮，便于继续接收入队回执。 */
-export type HarnessWorkerCommand = HarnessWorkerRequest | { readonly type: 'cancel' };
+export type HarnessApprovalDecision = {
+  readonly type: 'approvalDecision';
+  readonly id: string;
+  readonly outcome: ToolApprovalOutcome;
+};
 
-/** 最近一次模型请求的输入用量，包含缓存命中与缓存写入。 */
+/** 保持 IPC 连通以便回复审批，以及在取消期间接收已入队的回执。 */
+export type HarnessWorkerCommand = HarnessWorkerRequest | HarnessApprovalDecision | { readonly type: 'cancel' };
+
+/** 窗口显示最近请求的输入量，本轮明细累计实际收到的模型请求用量。 */
 export type HarnessWorkerUsage = {
-  readonly usedTokens: number;
+  readonly usedTokens?: number;
+  readonly turn?: ChatTokenUsage;
 };
 
 export type HarnessWorkerModelContext = {
@@ -26,13 +38,14 @@ export type HarnessWorkerModelContext = {
 };
 
 /** 只在 SDK 完成关闭后发送最终结果。 */
-export type HarnessWorkerReply =
+export type HarnessWorkerReply = {
+  readonly usage?: HarnessWorkerUsage;
+  readonly modelContext?: HarnessWorkerModelContext;
+} & (
   | {
       readonly ok: true;
       readonly answer: string;
       readonly sessionId: string;
-      readonly usage?: HarnessWorkerUsage;
-      readonly modelContext?: HarnessWorkerModelContext;
     }
   | {
       readonly ok: false;
@@ -41,11 +54,22 @@ export type HarnessWorkerReply =
       readonly sessionId?: string;
       /** SDK 确认旧会话不存在或工作目录不匹配，并且尚未提交本轮提示。 */
       readonly resumeUnavailable?: true;
+      /** 工作区工具尚未就绪且本轮未提交，可重试隔离会话。 */
+      readonly workspaceStartupFailed?: true;
       /** SDK 关闭未确认 CLI 已退出，停止操作不能按成功反馈。 */
       readonly shutdownFailed?: true;
-    };
+    }
+);
 
 /** 排队确认先于结果发送，宿主可据此清空草稿并继续等待回复。 */
 export type HarnessWorkerMessage =
   | HarnessWorkerReply
-  | { readonly type: 'accepted'; readonly sessionId: string };
+  | { readonly type: 'accepted'; readonly sessionId: string }
+  | { readonly type: 'activity'; readonly activity: ChatActivity }
+  | { readonly type: 'approval'; readonly sessionId: string; readonly request: ToolApprovalRequest }
+  | {
+    readonly type: 'approvalResolved';
+    readonly id: string;
+    readonly toolName: WriteToolName;
+    readonly outcome: ToolApprovalOutcome;
+  };

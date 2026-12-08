@@ -2,11 +2,14 @@
 **
 !package.json
 !README.md
+!CHANGELOG.md
 !docs/项目计划.md
 !docs/项目记忆与交接.md
+!docs/M3验收记录.md
 !resources/activity-bar.svg
 !dist/extension.cjs
 !dist/harness-worker.mjs
+!dist/harness-workspace-tools.mjs
 !dist/webview/main.js
 !dist/webview/main.css
 !dist/THIRD_PARTY_NOTICES.txt

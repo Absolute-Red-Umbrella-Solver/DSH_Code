@@ -6,10 +6,14 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { crc32 } from 'node:zlib';
 import { ChatConversation } from '../src/extension/chat/ChatConversation.ts';
 import { HarnessConversationRunner } from '../src/extension/harness/HarnessConversationRunner.ts';
 import { readHarnessWorkerEnvironment, storeHarnessApiKey } from '../src/extension/harness/harnessCredentials.ts';
 import { readHarnessLaunch } from '../src/extension/harness/readHarnessLaunch.ts';
+import { MAX_CHAT_IMAGE_BYTES } from '../src/shared/protocol/chatImages.ts';
+import { checkWorkspaceTools } from './smokeHarnessWorkspace.mjs';
+import { checkWorkspaceWrites } from './smokeHarnessWorkspaceWrite.mjs';
 
 const MOCK_KEY = 'dsh-code-loopback-fixture';
 const MOCK_SAVED_KEY = `dsh-code-paste-fixture-${'78_ab-CD'.repeat(8)}-end`;
@@ -30,10 +34,12 @@ const RESUME_PROMPT = 'DSH Code SDK smoke after cancellation';
 const RESTORED_PROMPT = 'DSH Code SDK smoke restored host';
 const REBUILT_PROMPT = 'DSH Code SDK smoke missing session';
 const PARTIAL_REPLY = 'partial-reply-to-omit';
-const INPUT_TOKENS = 3 + 11 + 2;
+const INPUT_TOKENS = 16;
+const MODEL_USAGE = { inputTokens: 3, outputTokens: 6, cacheReadTokens: 11, cacheWriteTokens: 2 };
+const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4IcQFAAKKAOXfRqfmAAAAAElFTkSuQmCC';
 
-/** 生成 DeepSeek Messages 适配器可以解析的完整 SSE 回复，包含缓存分项。 */
-function modelReply(model, stalled = false) {
+/** 模拟 DeepSeek Messages 的文本与工具 SSE，保留缓存用量和停止测试。 */
+function modelReply(model, { stalled = false, text = MOCK_REPLY, tools = [] } = {}) {
   const events = [
     {
       type: 'message_start',
@@ -46,12 +52,26 @@ function modelReply(model, stalled = false) {
         usage: { input_tokens: 3, cache_read_input_tokens: 11, cache_creation_input_tokens: 2, output_tokens: 0 },
       },
     },
-    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: stalled ? PARTIAL_REPLY : MOCK_REPLY } },
   ];
+  if (tools.length) {
+    for (const [index, { id, name, args }] of tools.entries()) events.push(
+      { type: 'content_block_start', index, content_block: { type: 'tool_use', id, name, input: {} } },
+      { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(args) } },
+      { type: 'content_block_stop', index },
+    );
+  } else {
+    events.push(
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: stalled ? PARTIAL_REPLY : text } },
+    );
+    if (!stalled) events.push({ type: 'content_block_stop', index: 0 });
+  }
   if (!stalled) events.push(
-    { type: 'content_block_stop', index: 0 },
-    { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 6 } },
+    {
+      type: 'message_delta',
+      delta: { stop_reason: tools.length ? 'tool_use' : 'end_turn', stop_sequence: null },
+      usage: { output_tokens: 6 },
+    },
     { type: 'message_stop' },
   );
   return events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
@@ -71,6 +91,7 @@ async function startModelFixture() {
   const stalled = Promise.withResolvers();
   const stalledClosed = Promise.withResolvers();
   let activeKey = MOCK_KEY;
+  let respond;
   const server = createServer(async (req, res) => {
     if (req.method !== 'POST' || req.url !== '/v1/messages') {
       res.writeHead(404).end();
@@ -88,11 +109,11 @@ async function startModelFixture() {
       }
       if (matchMessageText({ messages: body.messages.slice(-1) }, 'user', (content) => content === CANCEL_PROMPT)) {
         res.once('close', stalledClosed.resolve);
-        res.writeHead(200, { 'content-type': 'text/event-stream' }).write(modelReply(body.model, true));
+        res.writeHead(200, { 'content-type': 'text/event-stream' }).write(modelReply(body.model, { stalled: true }));
         stalled.resolve();
         return;
       }
-      res.writeHead(200, { 'content-type': 'text/event-stream' }).end(modelReply(body.model));
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).end(modelReply(body.model, respond?.(body)));
     } catch {
       res.writeHead(400).end();
     }
@@ -105,6 +126,7 @@ async function startModelFixture() {
     stalled: stalled.promise,
     stalledClosed: stalledClosed.promise,
     rotateKey(key) { activeKey = key; },
+    respondWith(responder) { respond = responder; },
     async close() {
       const closed = once(server, 'close');
       server.close();
@@ -115,9 +137,9 @@ async function startModelFixture() {
 }
 
 /** 记录真实的宿主状态广播，以区别入队回执和随后返回的回复。 */
-async function submit(conversation, requestId, prompt) {
+async function submit(conversation, requestId, prompt, images) {
   const states = [];
-  await conversation.submit(requestId, prompt, () => states.push(conversation.snapshot));
+  await conversation.submit(requestId, prompt, () => states.push(conversation.snapshot), undefined, images);
   return states;
 }
 
@@ -138,7 +160,70 @@ function checkReply(states, requestId, contextLimit = 1_048_576) {
   assert.equal(result.context.source, 'reported');
   assert.equal(result.context.usedTokens, INPUT_TOKENS);
   assert.equal(result.context.limitTokens, contextLimit);
+  assert.deepEqual(result.context.turn, MODEL_USAGE);
   return result.context;
+}
+
+function usageForRequests(count) {
+  return Object.fromEntries(Object.entries(MODEL_USAGE).map(([kind, tokens]) => [kind, tokens * count]));
+}
+
+/** 使用合成 PNG 文本块补齐容量，保留合法的图片结构和原有像素。 */
+function pngAtSizeLimit() {
+  const png = Buffer.from(PNG_BASE64, 'base64');
+  const size = MAX_CHAT_IMAGE_BYTES - png.length - 12;
+  const chunk = Buffer.alloc(size + 12, 0x78);
+  chunk.writeUInt32BE(size);
+  chunk.write('tEXt', 4);
+  chunk.write('Comment\0', 8);
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
+  return Buffer.concat([png.subarray(0, -12), chunk, png.subarray(-12)]).toString('base64');
+}
+
+/** 通过真实 SDK 验证图片可达模型，包含无文字和三个满容量附件的边界组合。 */
+async function checkImagePrompts() {
+  const imageRunner = createRunner();
+  try {
+    const chat = new ChatConversation(imageRunner.run, { runtime: 'harness' });
+    const before = fixture.requests.length;
+    const single = { type: 'image', id: 'image-1', name: '报错截图.png', mimeType: 'image/png', data: PNG_BASE64 };
+    const large = { ...single, data: pngAtSizeLimit() };
+    const group = [large, { ...large, id: 'image-2' }, { ...large, id: 'image-3' }];
+    const caption = 'Explain the attached fixture.';
+    for (const [index, { prompt, images }] of [
+      { prompt: caption, images: [single] },
+      { prompt: '', images: group },
+    ].entries()) {
+      const turnId = `image-turn-${index + 1}`;
+      const states = await submit(chat, turnId, prompt, images);
+      const context = checkReply(states, turnId);
+      assert.deepEqual(context.session, usageForRequests(index + 1));
+      const body = fixture.requests.at(-1);
+      assert.equal(body.model, FLASH);
+      const content = body.messages.at(-1).content;
+      assert.ok(Array.isArray(content));
+      assert.equal(content.some(({ type, text }) => type === 'text' && text === caption), Boolean(prompt));
+      const blocks = content.filter(({ type }) => type === 'image');
+      assert.equal(blocks.length, images.length);
+      for (const { source } of blocks) {
+        assert.equal(source.type, 'base64');
+        assert.equal(source.media_type, 'image/png');
+        const png = Buffer.from(source.data, 'base64');
+        assert.equal(png.readUInt32BE(16), 1);
+        assert.equal(png.readUInt32BE(20), 1);
+      }
+      const expectedLabels = images.map(({ id, name }) => ({ id, name }));
+      assert.deepEqual(chat.toPersisted().messages.at(-2).images, expectedLabels);
+    }
+    chat.setModel(PRO);
+    await submit(chat, 'unsupported-image', '', [single]);
+    assert.deepEqual(chat.snapshot.submission, { id: 'unsupported-image', accepted: false });
+    assert.match(chat.snapshot.error, /不支持图片/);
+    assert.equal(fixture.requests.length, before + 2);
+    console.log('图片回环验证通过，覆盖 Flash 图文、纯图片、三张 2 MiB 图片及 Pro 拒绝。');
+  } finally {
+    await imageRunner.dispose();
+  }
 }
 
 function assertReasoning(body, effort) {
@@ -259,6 +344,7 @@ try {
 
   process.env.DEEPSEEK_API_KEY = MOCK_KEY;
   const first = checkReply(await submit(conversation, 'first', FIRST_PROMPT), 'first');
+  assert.deepEqual(first.session, MODEL_USAGE);
   assert.equal(fixture.requests.length, 1);
   assertReasoning(fixture.requests[0], 'high');
   assert.ok(messageHasText(fixture.requests[0], 'user', FIRST_PROMPT), '斜杠开头的输入仍应作为普通消息发送。');
@@ -282,7 +368,7 @@ try {
   const authorized = [];
   await conversation.decidePermission(pending.at(-1).authorization.id, true,
     () => authorized.push(conversation.snapshot));
-  assert.deepEqual(checkReply(authorized, 'follow-up'), first);
+  assert.deepEqual(checkReply(authorized, 'follow-up'), { ...first, session: usageForRequests(2) });
   assert.equal(fileReads, 1);
   assert.equal(fixture.requests.length, 2);
   assertReasoning(fixture.requests[1], 'low');
@@ -295,7 +381,9 @@ try {
   conversation.setModel(PRO);
   conversation.setReasoningEffort('off');
   assert.equal(conversation.snapshot.context.source, 'unavailable');
+  assert.deepEqual(conversation.snapshot.context.session, usageForRequests(2));
   const switched = checkReply(await submit(conversation, 'switched', SWITCH_PROMPT), 'switched');
+  assert.deepEqual(switched.session, usageForRequests(3));
   assert.equal(fixture.requests.length, 3);
   assertReasoning(fixture.requests[2], 'off');
   assert.ok(!messageHasText(fixture.requests[2], 'user', FIRST_PROMPT));
@@ -305,7 +393,8 @@ try {
   assertAcknowledged(failed, 'auth-error');
   assert.equal(conversation.snapshot.status, 'error');
   assert.match(conversation.snapshot.error, /认证失败/);
-  assert.deepEqual(conversation.snapshot.context, switched, '同一上下文请求失败时保留上次上报的用量。');
+  const { turn: _withoutTurn, ...lastKnownContext } = switched;
+  assert.deepEqual(conversation.snapshot.context, lastKnownContext, '没有上报时只保留已知的窗口和累计用量。');
   assert.equal(conversation.snapshot.messages.at(-1).content, AUTH_FAILURE_PROMPT);
   assert.equal(fixture.requests.length, 4);
   assert.ok(messageHasText(fixture.requests[3], 'user', SWITCH_PROMPT));
@@ -356,6 +445,9 @@ try {
     `Harness SDK 回环测试通过：${fixture.requests.length} 次模拟模型请求，输入用量 ${first.usedTokens} token，`
       + `上下文上限 ${first.limitTokens}。已验证四档推理、停止、恢复会话及缺失回退。`,
   );
+  await checkImagePrompts();
+  await checkWorkspaceTools({ extensionPath, storagePath, cliEntry: launch.cliEntry, fixture, key: MOCK_REPLACEMENT_KEY });
+  await checkWorkspaceWrites({ extensionPath, storagePath, cliEntry: launch.cliEntry, fixture, key: MOCK_REPLACEMENT_KEY });
 } finally {
   try {
     await Promise.all([runner.dispose(), fixture.close()]);

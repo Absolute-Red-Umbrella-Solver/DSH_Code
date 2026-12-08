@@ -1,9 +1,12 @@
 import { Fragment, useEffect, useLayoutEffect, useRef } from "react";
-import { FlaskConical, KeyRound, Plug, SquarePen, Terminal, UserRound } from "lucide-react";
-import type { ChatMessage } from "../../../shared/protocol/chat.ts";
+import { FlaskConical, FolderOpen, KeyRound, Plug, Shield, SquarePen, Terminal, UserRound } from "lucide-react";
+import type { ChatMessage, WorkspaceToolScope } from "../../../shared/protocol/chat.ts";
 import { postToHost } from "../../platform/vscode.ts";
+import { ChatActivityTimeline } from "./ChatActivityTimeline.tsx";
 import { ChatAttachmentList } from "./ChatAttachmentList.tsx";
 import { ChatComposer } from "./ChatComposer.tsx";
+import { ChatImageReferences } from "./ChatImages.tsx";
+import { ChatToolApproval } from "./ChatToolApproval.tsx";
 import { EditorContextActions } from "./EditorContextActions.tsx";
 import { MessageMarkdown, type MessageMarkdownActions } from "./MessageMarkdown.tsx";
 import { PermissionPrompt } from "./PermissionPrompt.tsx";
@@ -45,7 +48,7 @@ export function ChatView() {
     if (history && followHistory.current) {
       history.scrollTop = history.scrollHeight;
     }
-  }, [chat.messages.length, chat.contextResetAt]);
+  }, [chat.messages, chat.contextResetAt]);
 
   /** 保留向上翻阅时的滚动位置，回到底部后继续跟随新消息。 */
   function rememberScrollPosition(): void {
@@ -96,6 +99,7 @@ export function ChatView() {
           <SquarePen aria-hidden="true" size={15} />
         </button>
       </header>
+      {chat.toolScope && <ToolScopeStatus scope={chat.toolScope} />}
       <div
         aria-label="聊天记录"
         className="chat__history"
@@ -110,7 +114,7 @@ export function ChatView() {
             <h1>DSH Code</h1>
             {chat.runtime && (
               <EditorContextActions
-                disabled={!chat.canConfigure || Boolean(chat.draft.trim())}
+                disabled={!chat.canConfigure || Boolean(chat.draft.trim()) || chat.imageDraft.images.length > 0}
                 onSelect={chat.prepareEditorContext}
               />
             )}
@@ -121,6 +125,7 @@ export function ChatView() {
               <Fragment key={index}>
                 {chat.contextResetAt === index && <ContextReset />}
                 <MessageEntry message={message} />
+                {chat.showToolActivity && message.activities && <ChatActivityTimeline activities={message.activities} />}
               </Fragment>
             ))}
             {chat.contextResetAt === chat.messages.length && <ContextReset />}
@@ -129,6 +134,10 @@ export function ChatView() {
       </div>
 
       <div className="chat__dock">
+        <div className="chat__sr-only" role="status">{chat.toolApproval ? "等待批准工作区写入" : ""}</div>
+        {chat.toolApproval && (
+          <ChatToolApproval approval={chat.toolApproval} decide={chat.decideToolApproval} key={chat.toolApproval.id} />
+        )}
         {chat.status === "awaitingPermission" && chat.authorization && (
           <PermissionPrompt
             authorization={chat.authorization}
@@ -139,6 +148,25 @@ export function ChatView() {
         <ChatComposer chat={chat} />
       </div>
     </main>
+  );
+}
+
+function ToolScopeStatus({ scope }: { readonly scope: WorkspaceToolScope }) {
+  const workspace = scope.mode === "workspace";
+  const Icon = workspace ? FolderOpen : Shield;
+  let label: string;
+  if (!workspace) {
+    label = `无工具模式 · ${scope.reason}`;
+  } else if (scope.writeEnabled) {
+    label = `${scope.multiRoot ? "首根写入需审批" : "写入需逐次审批"} · ${scope.folderName}`;
+  } else {
+    label = `${scope.multiRoot ? "工具仅读取首个根" : "工具只读"} · ${scope.folderName}`;
+  }
+  return (
+    <div className={`chat__tool-scope chat__tool-scope--${scope.mode}`} role="status">
+      <Icon aria-hidden="true" size={13} />
+      <span title={label}>{label}</span>
+    </div>
   );
 }
 
@@ -158,9 +186,10 @@ function MessageEntry({ message }: { readonly message: ChatMessage }) {
         {message.demo && <span className="chat__message-source">演示回复</span>}
       </div>
       {user || message.demo
-        ? <div className="chat__message-content">{message.content}</div>
+        ? message.content && <div className="chat__message-content">{message.content}</div>
         : <MessageMarkdown actions={messageActions} content={message.content} />}
       {message.files && <ChatAttachmentList files={message.files} />}
+      {message.images && <ChatImageReferences images={message.images} />}
     </li>
   );
 }

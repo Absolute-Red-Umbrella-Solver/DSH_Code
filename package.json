@@ -15,6 +15,12 @@
   "categories": [
     "Other"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "受限模式下仅使用隔离聊天，关闭工作区文件工具和引用。"
+    }
+  },
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit",
@@ -28,6 +34,10 @@
       {
         "command": "dshCode.clearApiKey",
         "title": "DSH Code: 清除已保存的 DeepSeek API Key"
+      },
+      {
+        "command": "dshCode.runDiagnostics",
+        "title": "DSH Code: 运行诊断"
       },
       {
         "command": "dshCode.attachSelection",
@@ -116,6 +126,12 @@
           "default": "",
           "scope": "machine",
           "description": "与扩展 SDK 同版本的 @deepseek-ai/dsh/lib/bin.js 绝对路径。留空时使用 DSH_CODE_CLI_ENTRY 或项目依赖。"
+        },
+        "dshCode.workspace.write": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "在受信任的本地首个工作区文件夹启用逐次审批写入。下一轮生效。"
         }
       }
     },
