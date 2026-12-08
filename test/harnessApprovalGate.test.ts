@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { HarnessApprovalGate } from '../src/extension/harness/harnessApprovalGate.ts';
 import type { HarnessWorkerMessage } from '../src/extension/harness/workerProtocol.ts';
-import { TOOL_APPROVAL_TIMEOUT_MS } from '../src/shared/protocol/toolApproval.ts';
+import { readToolApprovalRequest, TOOL_APPROVAL_TIMEOUT_MS } from '../src/shared/protocol/toolApproval.ts';
+import { encodeWorkspaceCommandApproval } from '../src/shared/protocol/workspaceCommand.ts';
 
 const SESSION = 'session-fixture';
 const CALL = {
@@ -11,12 +12,12 @@ const CALL = {
 };
 type ApprovalEvent = Extract<HarnessWorkerMessage, { readonly type: 'approval' | 'approvalResolved' }>;
 
-function fixture() {
+function fixture(scope?: ConstructorParameters<typeof HarnessApprovalGate>[3]) {
   const controller = new AbortController();
   const events: ApprovalEvent[] = [];
   const gate = new HarnessApprovalGate((event) => events.push(event), controller.signal, {
     DEEPSEEK_API_KEY: 'fixture-private-key',
-  });
+  }, scope);
   gate.bind(SESSION);
   return { gate, controller, events };
 }
@@ -29,17 +30,18 @@ function sentApproval(events: ApprovalEvent[]) {
 
 test('匹配调用只投影路径、理由和标识，按本次审批 ID 结算一次', async () => {
   const { gate, events } = fixture();
+  const target = `${'nested-directory/'.repeat(40)}main.ts`;
   gate.observe({
     type: 'tool/call',
     data: {
       callId: CALL.callId, name: 'write',
-      arguments: JSON.stringify({ file_path: 'src/main.ts', content: 'fixture-private-file' }),
+      arguments: JSON.stringify({ file_path: target, content: 'fixture-private-file' }),
     },
   });
   const first = gate.request({ ...CALL, reason: `${CALL.reason}\nfixture-private-key` });
   const approval = sentApproval(events);
   assert.equal(approval.callId, CALL.callId);
-  assert.deepEqual(approval.paths, ['src/main.ts']);
+  assert.deepEqual(readToolApprovalRequest(approval)?.paths, [target]);
   assert.equal(approval.reason, 'Update the fixture. [已脱敏]');
   assert.doesNotMatch(JSON.stringify(approval), /fixture-private/);
   gate.decide('unrelated-approval', 'allowed-once');
@@ -98,4 +100,53 @@ test('其他会话、危险权限、无理由和并发重复的审批默认拒�
   assert.deepEqual(await gate.request(CALL), { outcome: 'rejected' });
   gate.close();
   assert.deepEqual(await pending, { outcome: 'cancelled' });
+});
+
+test('命令审批精确绑定本轮会话、调用、原始命令、目录与理由，并且每次调用只展示一次', async () => {
+  const { gate, events } = fixture({ write: false, command: true });
+  const args = { command: ' echo "fixture input" ', workdir: './src', justification: 'Check the fixture.' };
+  const command = { text: args.command, directory: 'src' };
+  const call = {
+    sessionId: SESSION, toolName: 'run_command', callId: 'toolu_command',
+    reason: encodeWorkspaceCommandApproval(command, args.justification),
+  };
+  assert.deepEqual(await gate.request(CALL), { outcome: 'rejected' });
+  assert.deepEqual(await gate.request(call), { outcome: 'rejected' });
+  gate.observe({ type: 'tool/call', data: { callId: call.callId, name: call.toolName, arguments: JSON.stringify(args) } });
+  for (const value of [
+    { ...call, sessionId: 'other-session' },
+    { ...call, callId: 'toolu_other' },
+    { ...call, reason: encodeWorkspaceCommandApproval({ ...command, text: args.command.trim() }, args.justification) },
+    { ...call, reason: encodeWorkspaceCommandApproval({ ...command, directory: '.' }, args.justification) },
+    { ...call, reason: encodeWorkspaceCommandApproval(command, 'Different justification.') },
+  ]) assert.deepEqual(await gate.request(value), { outcome: 'rejected' });
+  assert.deepEqual(events, []);
+
+  const pending = gate.request(call);
+  const approval = readToolApprovalRequest(sentApproval(events));
+  assert.ok(approval?.toolName === 'run_command');
+  assert.deepEqual(approval.command, command);
+  assert.deepEqual(approval.paths, []);
+  gate.decide(approval.id, 'allowed-once');
+  assert.deepEqual(await pending, { outcome: 'allowed-once' });
+  assert.deepEqual(await gate.request(call), { outcome: 'rejected' });
+  assert.deepEqual(events.at(-1), { type: 'approvalResolved', id: approval.id, toolName: 'run_command', outcome: 'allowed-once' });
+  gate.close();
+});
+
+test('命令关闭或文本包含运行时凭据时不会展示审批卡片', async () => {
+  for (const enabled of [false, true]) {
+    const { gate, events } = fixture({ write: true, command: enabled });
+    const command = { text: 'echo fixture-private-key', directory: '.' };
+    const call = {
+      sessionId: SESSION, toolName: 'run_command', callId: 'toolu_sensitive_command',
+      reason: encodeWorkspaceCommandApproval(command, 'Check the fixture.'),
+    };
+    gate.observe({ type: 'tool/call', data: {
+      callId: call.callId, name: call.toolName, arguments: { command: command.text, justification: 'Check the fixture.' },
+    } });
+    assert.deepEqual(await gate.request(call), { outcome: 'rejected' });
+    assert.deepEqual(events, []);
+    gate.close();
+  }
 });

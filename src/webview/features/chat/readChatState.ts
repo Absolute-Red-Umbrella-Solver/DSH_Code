@@ -12,8 +12,10 @@ import {
 } from "../../../shared/protocol/chat.ts";
 import { readChatImageLabels } from "../../../shared/protocol/chatImages.ts";
 import { readChatTokenUsage } from "../../../shared/protocol/chatUsage.ts";
+import { readChatTurnChanges } from "../../../shared/protocol/turnChanges.ts";
 import { MAX_TURN_ACTIVITIES, isWorkspaceToolScope, readChatActivity, upsertChatActivity } from "../../../shared/protocol/toolActivity.ts";
 import { readChatToolApproval } from "../../../shared/protocol/toolApproval.ts";
+import { readChatToolQuestion } from "../../../shared/protocol/userQuestion.ts";
 
 /**
  * 校验宿主到界面的消息及嵌套数据。无法识别的快照不替换当前界面状态。
@@ -74,7 +76,7 @@ function isChatState(value: unknown): value is ChatState {
   const {
     runtime, status, messages, modelId, permissionMode, attachments, context,
     authorization, submission, retry, error, activeRequestId, stopping, stopped, reasoningEffort, contextResetAt,
-    toolApproval, toolScope,
+    toolApproval, toolQuestion, toolScope,
   } = value;
   return (
     (runtime === "demo" || runtime === "harness") &&
@@ -91,6 +93,10 @@ function isChatState(value: unknown): value is ChatState {
     (authorization === undefined ? status !== "awaitingPermission" : isAuthorization(authorization)) &&
     (toolApproval === undefined || runtime === "harness" && status === "running" &&
       activeRequestId !== undefined && readChatToolApproval(toolApproval)?.requestId === activeRequestId) &&
+    (toolQuestion === undefined || runtime === "harness" && status === "running" && !stopping
+      && isWorkspaceToolScope(toolScope) && toolScope.mode === "workspace"
+      && toolApproval === undefined && authorization === undefined && activeRequestId !== undefined
+      && readChatToolQuestion(toolQuestion)?.requestId === activeRequestId) &&
     (submission === undefined || isSubmission(submission)) &&
     (retry === undefined || status === "error" && isRecord(retry) && isRequestId(retry.requestId)) &&
     (activeRequestId === undefined || (status === "running" || status === "awaitingPermission") && isRequestId(activeRequestId)) &&
@@ -113,6 +119,7 @@ function isChatMessage(value: unknown): value is ChatMessage {
     (value.demo === undefined || value.demo === true) &&
     (value.files === undefined || isFileList(value.files)) &&
     (value.images === undefined || value.role === "user" && readChatImageLabels(value.images) !== undefined) &&
+    (value.turnChanges === undefined || value.role === "user" && readChatTurnChanges(value.turnChanges) !== undefined) &&
     (value.activities === undefined || value.role === "user" && Array.isArray(value.activities)
       && value.activities.length <= MAX_TURN_ACTIVITIES && value.activities.every(readChatActivity))
   );

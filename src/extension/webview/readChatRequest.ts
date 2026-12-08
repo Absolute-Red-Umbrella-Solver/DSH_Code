@@ -10,6 +10,8 @@ import {
 } from '../../shared/protocol/chat.ts';
 import { readExternalChatUrl, readWorkspaceChatLink } from '../../shared/protocol/chatLinks.ts';
 import { isToolApprovalId } from '../../shared/protocol/toolApproval.ts';
+import { readToolQuestionResponse } from '../../shared/protocol/userQuestion.ts';
+import { isTurnChangePath, isTurnReviewId } from '../../shared/protocol/turnChanges.ts';
 import { readChatImageInputs } from '../chat/readChatImageInputs.ts';
 
 /**
@@ -25,6 +27,7 @@ export function readChatRequest(value: unknown): WebviewToHostMessage | undefine
     case 'ready':
     case 'pickFiles':
     case 'configureApiKey':
+    case 'configureWorkspaceTools':
       return { type: value.type };
     case 'submit': {
       if (!('requestId' in value) || !isMessageId(value.requestId)
@@ -75,6 +78,14 @@ export function readChatRequest(value: unknown): WebviewToHostMessage | undefine
         return { type: 'openFile', path: value.path };
       }
       break;
+    case 'openTurnDiff':
+      if ('reviewId' in value && isTurnReviewId(value.reviewId) && 'path' in value && isTurnChangePath(value.path)) {
+        return { type: 'openTurnDiff', reviewId: value.reviewId, path: value.path };
+      }
+      break;
+    case 'revertTurn':
+      if ('reviewId' in value && isTurnReviewId(value.reviewId)) return { type: 'revertTurn', reviewId: value.reviewId };
+      break;
     case 'copyCode':
       if ('text' in value && typeof value.text === 'string' && value.text.length <= MAX_CLIPBOARD_TEXT_LENGTH) {
         return { type: 'copyCode', text: value.text };
@@ -105,6 +116,12 @@ export function readChatRequest(value: unknown): WebviewToHostMessage | undefine
         return { type: 'decideToolApproval', approvalId: value.approvalId, decision: value.decision };
       }
       break;
+    case 'answerToolQuestion': {
+      if (!('questionId' in value) || !isToolApprovalId(value.questionId) || !('response' in value)) break;
+      const response = readToolQuestionResponse(value.response);
+      if (response) return { type: 'answerToolQuestion', questionId: value.questionId, response };
+      break;
+    }
   }
   return undefined;
 }

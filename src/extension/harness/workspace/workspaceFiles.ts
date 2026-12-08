@@ -5,6 +5,7 @@ import { TextDecoder } from 'node:util';
 import { normalizeWorkspaceRelativePath } from '../../../shared/protocol/chatLinks.ts';
 
 export const MAX_WORKSPACE_FILE_BYTES = 1024 * 1024;
+export const WORKSPACE_TOOL_TIMEOUT_MESSAGE = 'Workspace tool timed out. Narrow the path or pattern.';
 const MAX_SEARCH_ENTRIES = 12_000;
 const EXCLUDED_NAMES = new Set(['.git', '.hg', '.svn', '.dsh', 'node_modules']);
 const RESTRICTED_FILE = /^(?:\.env(?:\.|$)|\.npmrc$|\.netrc$|id_rsa|credentials)|\.(?:pem|key|p12)$/i;
@@ -18,7 +19,9 @@ export type WorkspaceMutationTarget = {
   readonly parent: Entry;
   readonly stats?: BigIntStats;
 };
+export type WorkspaceText = { readonly text: string; readonly stats: BigIntStats };
 type ReadBudget = { remainingBytes: number; truncated: boolean };
+export type SearchEntryFilter = (path: string, directory: boolean) => boolean;
 
 /** 工具参数只接受工作区相对路径，统一分隔符并排除 VCS、依赖目录和常见凭据文件。 */
 export function workspaceRelativePath(value: unknown): string | undefined {
@@ -56,12 +59,26 @@ export class WorkspaceFiles {
 
   /** 打开后复核文件句柄与路径的身份，再从同一个句柄读取有上限的 UTF-8 文本。 */
   read(path: string, signal: AbortSignal, budget?: ReadBudget): Promise<string> {
-    return this.readText(path, signal, false, budget);
+    return this.readText(path, signal, false, budget).then(({ text }) => text);
   }
 
   /** 写入校验保留 BOM，以便拒绝 SDK 无法原样编辑的编码。 */
   readForMutation(path: string, signal: AbortSignal): Promise<string> {
-    return this.readText(path, signal, true);
+    return this.readVersioned(path, signal).then(({ text }) => text);
+  }
+
+  /** 提供与读取内容一致的文件身份，供本轮写冲突和快照校验复用。 */
+  readVersioned(path: string, signal: AbortSignal, budget?: ReadBudget): Promise<WorkspaceText> {
+    return this.readText(path, signal, true, budget);
+  }
+
+  /** 固定命令的起始目录，并可复核等待审批前后的目录身份。 */
+  async inspectDirectory(path: string, expected?: Entry): Promise<Entry> {
+    const current = await this.inspect(path, true);
+    if (expected && (expected.absolute !== current.absolute || !sameEntry(expected.stats, current.stats))) {
+      throw new WorkspaceToolError('The command working directory changed.');
+    }
+    return current;
   }
 
   /** 复用只读规则验证父目录和目标，允许在已存在的普通目录下新建文件。 */
@@ -84,7 +101,7 @@ export class WorkspaceFiles {
     return { absolute, parent, stats };
   }
 
-  private async readText(path: string, signal: AbortSignal, preserveBom: boolean, budget?: ReadBudget): Promise<string> {
+  private async readText(path: string, signal: AbortSignal, preserveBom: boolean, budget?: ReadBudget): Promise<WorkspaceText> {
     signal.throwIfAborted();
     const before = await this.inspect(path, false);
     if (before.stats.size > MAX_WORKSPACE_FILE_BYTES) {
@@ -94,7 +111,8 @@ export class WorkspaceFiles {
     try {
       const opened = await handle.stat({ bigint: true });
       const after = await this.inspect(path, false);
-      if (!opened.isFile() || opened.nlink !== 1n || !sameEntry(before.stats, opened) || !sameEntry(after.stats, opened)) {
+      if (!opened.isFile() || opened.nlink !== 1n
+        || !sameWorkspaceFileVersion(before.stats, opened) || !sameWorkspaceFileVersion(after.stats, opened)) {
         throw new WorkspaceToolError('The file changed while opening.');
       }
       if (opened.size > MAX_WORKSPACE_FILE_BYTES) {
@@ -117,17 +135,21 @@ export class WorkspaceFiles {
         if (bytesRead === 0) break;
         offset += bytesRead;
       }
-      if (offset > size) {
-        throw new WorkspaceToolError('The file grew while reading.');
+      const finished = await handle.stat({ bigint: true });
+      if (offset !== size || !sameWorkspaceFileVersion(opened, finished) || finished.nlink !== 1n) {
+        throw new WorkspaceToolError('The file changed while reading.');
       }
-      return decodeText(buffer.subarray(0, offset), preserveBom);
+      return { text: decodeText(buffer.subarray(0, offset), preserveBom), stats: finished };
     } finally {
       await handle.close();
     }
   }
 
-  /** 按需遍历普通文件并限制扫描项数。截断信息只进入模型结果。 */
-  async *walk(path: string, budget: { truncated: boolean }, signal: AbortSignal): AsyncGenerator<string> {
+  /** 先筛选目录项名称，进入目录或返回文件前仍核对真实路径和文件身份。 */
+  async *walk(
+    path: string, budget: { truncated: boolean }, signal: AbortSignal, include?: SearchEntryFilter,
+  ): AsyncGenerator<string> {
+    signal.throwIfAborted();
     const root = await this.inspect(path, true);
     const pending = [{ path, entry: root }];
     let visited = 0;
@@ -146,13 +168,15 @@ export class WorkspaceFiles {
             budget.truncated = true;
             return;
           }
-          if (!item.isFile() && !item.isDirectory()) continue;
+          const isDirectory = item.isDirectory();
+          if (!isDirectory && !item.isFile()) continue;
           const candidate = current.path === '.' ? item.name : `${current.path}/${item.name}`;
           if (workspaceRelativePath(candidate) !== candidate) continue;
+          if (include && !include(candidate, isDirectory)) continue;
           // 枚举结果只作提示，普通文件和真实路径仍须重新校验。
-          const entry = await this.inspect(candidate, item.isDirectory()).catch(() => undefined);
+          const entry = await this.inspect(candidate, isDirectory).catch(() => undefined);
           if (!entry) continue;
-          if (item.isDirectory()) pending.push({ path: candidate, entry });
+          if (isDirectory) pending.push({ path: candidate, entry });
           else yield candidate;
         }
       } finally {
@@ -197,8 +221,12 @@ export function sameMutationTarget(first: WorkspaceMutationTarget, second: Works
   const { stats: before } = first;
   const { stats: after } = second;
   if (!before || !after) return before === after;
-  return sameEntry(before, after) && before.size === after.size
-    && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
+  return sameWorkspaceFileVersion(before, after);
+}
+
+export function sameWorkspaceFileVersion(first: BigIntStats, second: BigIntStats): boolean {
+  return sameEntry(first, second) && first.size === second.size
+    && first.mtimeNs === second.mtimeNs && first.ctimeNs === second.ctimeNs;
 }
 
 function decodeText(bytes: Buffer, preserveBom: boolean): string {

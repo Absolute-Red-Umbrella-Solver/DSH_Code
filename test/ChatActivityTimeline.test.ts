@@ -38,3 +38,53 @@ test('卡片默认折叠并按顺序渲染失败、成功和取消状态，摘�
   assert.match(html, /1.1 s/u);
   assert.match(html, /已取消/u);
 });
+
+test('写卡片和汇总展示统计、文件 diff 和撤销入口', () => {
+  const change = { operation: 'update', added: 3, removed: 2 } as const;
+  const path = 'src/fixture.ts';
+  const html = renderToStaticMarkup(createElement(ChatActivityTimeline, {
+    activities: [{ id: 'write-1', tool: 'edit', status: 'succeeded', summary: '编辑文件', files: [path], change }],
+    review: { id: 'ab000000-0000-4000-8000-000000000000', files: [{ ...change, path }], reverted: false },
+    openDiff() {},
+    revert() {},
+    canRevert: false,
+  }));
+  assert.equal(html.match(/aria-label="查看 src\/fixture.ts 的变更"/gu)?.length, 2);
+  assert.match(html, /修改 1 个文件/u);
+  assert.match(html, /chat-activity__added">\+3<\/span> \/ <span class="chat-activity__removed">-2<\/span>/u);
+  assert.match(html, /aria-label="撤销本轮修改"[^>]*\sdisabled=""/u);
+});
+
+test('新建卡片只展示新增行数，超出统计预算的卡片显示大量修改', () => {
+  const html = renderToStaticMarkup(createElement(ChatActivityTimeline, {
+    activities: [
+      {
+        id: 'write-create', tool: 'write', status: 'succeeded', summary: '写入文件 · src/created.ts',
+        files: ['src/created.ts'], change: { operation: 'create', added: 3, removed: 0 },
+      },
+      {
+        id: 'edit-large', tool: 'edit', status: 'succeeded', summary: '编辑文件 · src/large.ts',
+        files: ['src/large.ts'], change: { operation: 'update', approximate: true },
+      },
+    ],
+  }));
+  assert.match(html, /新建文件/u);
+  assert.match(html, /chat-activity__added">\+3<\/span>/u);
+  assert.match(html, /class="chat-activity__counts">大量修改<\/span>/u);
+  assert.doesNotMatch(html, /chat-activity__removed|undefined|NaN/u);
+});
+
+test('命令活动展示退出码和取消状态，不把未执行的命令标为退出零', () => {
+  const html = renderToStaticMarkup(createElement(ChatActivityTimeline, {
+    activities: [
+      { id: 'command-ok', tool: 'run_command', summary: '执行命令', status: 'succeeded', exitCode: 0, durationMs: 81 },
+      { id: 'command-failed', tool: 'run_command', summary: '执行命令', status: 'failed', exitCode: 17 },
+      { id: 'command-cancelled', tool: 'run_command', summary: '执行命令', status: 'cancelled' },
+    ],
+  }));
+  assert.match(html, /执行命令/u);
+  assert.match(html, /chat-activity--succeeded[\s\S]*退出码 0[\s\S]*81 ms/u);
+  assert.match(html, /chat-activity--failed[\s\S]*退出码 17[\s\S]*chat-activity--cancelled/u);
+  assert.equal(html.match(/退出码/gu)?.length, 2);
+  assert.match(html, /已取消/u);
+});

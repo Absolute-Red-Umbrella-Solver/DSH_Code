@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useRef } from "react";
-import { FlaskConical, FolderOpen, KeyRound, Plug, Shield, SquarePen, Terminal, UserRound } from "lucide-react";
+import { FlaskConical, FolderOpen, KeyRound, Plug, Settings2, Shield, SquarePen, Terminal, UserRound } from "lucide-react";
 import type { ChatMessage, WorkspaceToolScope } from "../../../shared/protocol/chat.ts";
 import { postToHost } from "../../platform/vscode.ts";
 import { ChatActivityTimeline } from "./ChatActivityTimeline.tsx";
@@ -7,6 +7,7 @@ import { ChatAttachmentList } from "./ChatAttachmentList.tsx";
 import { ChatComposer } from "./ChatComposer.tsx";
 import { ChatImageReferences } from "./ChatImages.tsx";
 import { ChatToolApproval } from "./ChatToolApproval.tsx";
+import { ChatToolQuestion } from "./ChatToolQuestion.tsx";
 import { EditorContextActions } from "./EditorContextActions.tsx";
 import { MessageMarkdown, type MessageMarkdownActions } from "./MessageMarkdown.tsx";
 import { PermissionPrompt } from "./PermissionPrompt.tsx";
@@ -17,6 +18,9 @@ const messageActions: MessageMarkdownActions = {
   openFile: (path) => postToHost({ type: "openFile", path }),
   copyCode: (text) => postToHost({ type: "copyCode", text }),
 };
+const openTurnDiff = (reviewId: string, path: string) => postToHost({ type: "openTurnDiff", reviewId, path });
+const revertTurn = (reviewId: string) => postToHost({ type: "revertTurn", reviewId });
+const configureWorkspaceTools = () => postToHost({ type: "configureWorkspaceTools" });
 
 /**
  * 组织聊天面板的顶部操作、消息区和底部输入。
@@ -99,7 +103,7 @@ export function ChatView() {
           <SquarePen aria-hidden="true" size={15} />
         </button>
       </header>
-      {chat.toolScope && <ToolScopeStatus scope={chat.toolScope} />}
+      {chat.toolScope && <ToolScopeStatus disabled={!chat.canConfigure} scope={chat.toolScope} />}
       <div
         aria-label="聊天记录"
         className="chat__history"
@@ -125,7 +129,13 @@ export function ChatView() {
               <Fragment key={index}>
                 {chat.contextResetAt === index && <ContextReset />}
                 <MessageEntry message={message} />
-                {chat.showToolActivity && message.activities && <ChatActivityTimeline activities={message.activities} />}
+                {chat.showToolActivity && (message.activities || message.turnChanges) && <ChatActivityTimeline
+                  activities={message.activities}
+                  canRevert={chat.canConfigure}
+                  openDiff={openTurnDiff}
+                  revert={revertTurn}
+                  review={message.turnChanges}
+                />}
               </Fragment>
             ))}
             {chat.contextResetAt === chat.messages.length && <ContextReset />}
@@ -134,9 +144,15 @@ export function ChatView() {
       </div>
 
       <div className="chat__dock">
-        <div className="chat__sr-only" role="status">{chat.toolApproval ? "等待批准工作区写入" : ""}</div>
+        <div className="chat__sr-only" role="status">
+          {chat.toolApproval && (chat.toolApproval.toolName === "run_command" ? "等待批准工作区命令" : "等待批准工作区写入")}
+        </div>
+        <div className="chat__sr-only" role="status">{chat.toolQuestion ? "DeepSeek 等待澄清" : ""}</div>
         {chat.toolApproval && (
           <ChatToolApproval approval={chat.toolApproval} decide={chat.decideToolApproval} key={chat.toolApproval.id} />
+        )}
+        {chat.toolQuestion && (
+          <ChatToolQuestion question={chat.toolQuestion} respond={chat.answerToolQuestion} key={chat.toolQuestion.id} />
         )}
         {chat.status === "awaitingPermission" && chat.authorization && (
           <PermissionPrompt
@@ -151,21 +167,31 @@ export function ChatView() {
   );
 }
 
-function ToolScopeStatus({ scope }: { readonly scope: WorkspaceToolScope }) {
+function ToolScopeStatus({ disabled, scope }: { readonly disabled: boolean; readonly scope: WorkspaceToolScope }) {
   const workspace = scope.mode === "workspace";
   const Icon = workspace ? FolderOpen : Shield;
   let label: string;
   if (!workspace) {
     label = `无工具模式 · ${scope.reason}`;
+  } else if (scope.commandEnabled) {
+    label = `${scope.writeEnabled ? "写入和命令需审批" : "文件只读 · 命令需审批"} · ${scope.folderName}`;
   } else if (scope.writeEnabled) {
     label = `${scope.multiRoot ? "首根写入需审批" : "写入需逐次审批"} · ${scope.folderName}`;
   } else {
     label = `${scope.multiRoot ? "工具仅读取首个根" : "工具只读"} · ${scope.folderName}`;
   }
   return (
-    <div className={`chat__tool-scope chat__tool-scope--${scope.mode}`} role="status">
+    <div className={`chat__tool-scope chat__tool-scope--${scope.mode}`}>
       <Icon aria-hidden="true" size={13} />
-      <span title={label}>{label}</span>
+      <span role="status" title={label}>{label}</span>
+      {workspace && <button
+        aria-label="工作区工具权限"
+        className="chat-icon-button chat__tool-settings"
+        disabled={disabled}
+        onClick={configureWorkspaceTools}
+        title="工作区工具权限"
+        type="button"
+      ><Settings2 aria-hidden="true" size={14} /></button>}
     </div>
   );
 }

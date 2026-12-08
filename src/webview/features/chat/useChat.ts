@@ -13,6 +13,7 @@ import {
   type ReasoningEffort,
 } from "../../../shared/protocol/chat.ts";
 import type { ToolApprovalDecision } from "../../../shared/protocol/toolApproval.ts";
+import type { ToolQuestionResponse } from "../../../shared/protocol/userQuestion.ts";
 import { postToHost, subscribeToHost } from "../../platform/vscode.ts";
 import { ChatActionGate } from "./chatActionGate.ts";
 import { applyChatActivity, readChatActivityUpdate, readChatCapabilities, readChatState, readEditorDraft, readNewSessionResult } from "./readChatState.ts";
@@ -244,6 +245,12 @@ export function useChat() {
     }
   }
 
+  function answerToolQuestion(questionId: string, response: ToolQuestionResponse): void {
+    if (status === "running" && !stopping && state?.toolQuestion?.id === questionId) {
+      postToHost({ type: "answerToolQuestion", questionId, response });
+    }
+  }
+
   return {
     runtime: state?.runtime,
     showToolActivity,
@@ -257,6 +264,8 @@ export function useChat() {
     context: state?.context,
     authorization: state?.authorization,
     toolApproval: stopping ? undefined : state?.toolApproval,
+    toolQuestion: stopping ? undefined : state?.toolQuestion,
+    answerToolQuestion,
     status,
     stopping,
     stopped: state?.stopped === true,

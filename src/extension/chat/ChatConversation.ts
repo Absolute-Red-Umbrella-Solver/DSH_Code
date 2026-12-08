@@ -18,10 +18,14 @@ import {
   type WorkspaceToolScope,
 } from '../../shared/protocol/chat.ts';
 import { addChatTokenUsage } from '../../shared/protocol/chatUsage.ts';
-import { isWorkspaceToolScope, readChatActivity, upsertChatActivity } from '../../shared/protocol/toolActivity.ts';
+import { isWorkspaceToolScope, isWriteActivity, readChatActivity, upsertChatActivity } from '../../shared/protocol/toolActivity.ts';
+import type { ChatTurnChanges } from '../../shared/protocol/turnChanges.ts';
 import {
   readToolApprovalRequest, type ToolApprovalDecision, type ToolApprovalOutcome, type ToolApprovalRequest,
 } from '../../shared/protocol/toolApproval.ts';
+import {
+  readToolQuestion, readToolQuestionResponse, type ToolQuestion, type ToolQuestionOutcome, type ToolQuestionResponse,
+} from '../../shared/protocol/userQuestion.ts';
 import { WorkspaceChatFileError } from './readWorkspaceChatFile.ts';
 import type { ChatTranscript } from './sessionStore.ts';
 import type { ConversationFile } from './WorkspaceChatFiles.ts';
@@ -36,9 +40,10 @@ export type PromptInput = {
 };
 
 /** 执行器返回本轮回复及可用指标，或可以直接展示的失败提示。 */
-export type PromptResult =
+export type PromptResult = { readonly turnChanges?: ChatTurnChanges } & (
   | { ok: true; answer: string; demo?: true; context?: ContextUsage }
-  | { ok: false; error: string; shutdownFailed?: true; context?: ContextUsage };
+  | { ok: false; error: string; shutdownFailed?: true; context?: ContextUsage }
+);
 
 /** 执行器仅上报实际工具范围和可展示的活动摘要。 */
 export type PromptEvents = {
@@ -46,6 +51,8 @@ export type PromptEvents = {
   readonly scope: (scope: WorkspaceToolScope) => void;
   readonly approval?: (request: ToolApprovalRequest, decide: (outcome: ToolApprovalOutcome) => void) => void;
   readonly approvalClosed?: (id: string) => void;
+  readonly question?: (question: ToolQuestion, respond: (response: ToolQuestionResponse) => void) => void;
+  readonly questionClosed?: (id: string, outcome: ToolQuestionOutcome) => void;
 };
 
 /**
@@ -114,7 +121,9 @@ export class ChatConversation {
   private failedTurn: FailedTurn | undefined;
   private readonly receipts = new Map<string, Submission>();
   private activeTurn: Turn | undefined;
+  private workspaceMaintenance = false;
   private pendingToolApproval?: { readonly id: string; readonly decide: (outcome: ToolApprovalOutcome) => void };
+  private pendingToolQuestion?: { readonly id: string; readonly respond: (response: ToolQuestionResponse) => void };
   private readonly runPrompt: RunPrompt;
   private readonly resetRuntimeSession?: () => void;
   private readonly onTranscriptChanged?: ConversationOptions['onTranscriptChanged'];
@@ -137,7 +146,25 @@ export class ChatConversation {
   }
 
   get busy(): boolean {
-    return this.activeTurn !== undefined;
+    return this.activeTurn !== undefined || this.workspaceMaintenance;
+  }
+
+  /** 用户确认撤销后锁定会话，避免新一轮写入与恢复并发。 */
+  async runWorkspaceMaintenance<T>(action: () => Promise<T>): Promise<T | undefined> {
+    if (this.busy) return;
+    this.workspaceMaintenance = true;
+    try {
+      return await action();
+    } finally {
+      this.workspaceMaintenance = false;
+    }
+  }
+
+  markTurnReverted(reviewId: string): void {
+    const messages = this.state.messages.map((message) =>
+      message.turnChanges?.id === reviewId && !message.turnChanges.reverted
+        ? { ...message, turnChanges: { ...message.turnChanges, reverted: true } } : message);
+    if (messages.some((message, index) => message !== this.state.messages[index])) this.update({ messages });
   }
 
   /** 只恢复已校验的记录和模型设置。附件读取及授权仍须在本窗口重新发起。 */
@@ -176,6 +203,7 @@ export class ChatConversation {
           mode: scope.mode, folderName: scope.folderName,
           ...(scope.multiRoot && { multiRoot: true }),
           ...(scope.writeEnabled && { writeEnabled: true }),
+          ...(scope.commandEnabled && { commandEnabled: true }),
         }
         : { mode: scope.mode, reason: scope.reason },
     });
@@ -252,8 +280,9 @@ export class ChatConversation {
     const turn = this.activeTurn;
     if (!turn || turn.requestId !== requestId || this.state.status !== 'running' || this.state.stopping) return;
     this.pendingToolApproval = undefined;
-    this.update({ stopping: true, toolApproval: undefined });
-    this.settleActivities(turn, 'cancelled');
+    this.pendingToolQuestion = undefined;
+    this.update({ stopping: true, toolApproval: undefined, toolQuestion: undefined });
+    this.settleActivities(turn, 'cancelled', false);
     publish();
     turn.controller.abort();
     // 附件读取还没有启动运行时，迟到的文本可直接丢弃。
@@ -385,8 +414,9 @@ export class ChatConversation {
     const approval = readToolApprovalRequest(value);
     if (this.activeTurn !== turn || turn.controller.signal.aborted || stopping) {
       decide('cancelled');
-    } else if (!approval || approval.expiresAt <= Date.now() || this.pendingToolApproval || status !== 'running'
-      || runtime !== 'harness' || toolScope?.mode !== 'workspace' || !toolScope.writeEnabled) {
+    } else if (!approval || approval.expiresAt <= Date.now() || this.pendingToolApproval || this.pendingToolQuestion || status !== 'running'
+      || runtime !== 'harness' || toolScope?.mode !== 'workspace'
+      || !(approval.toolName === 'run_command' ? toolScope.commandEnabled : toolScope.writeEnabled)) {
       decide('rejected');
     } else {
       this.pendingToolApproval = { id: approval.id, decide };
@@ -400,6 +430,57 @@ export class ChatConversation {
     this.pendingToolApproval = undefined;
     this.update({ toolApproval: undefined });
     publish();
+  }
+
+  /** 只处理本轮、当前澄清的答案。取消通过停止流程终结本轮。 */
+  respondToQuestion(questionId: string, value: ToolQuestionResponse, publish: PublishState): void {
+    const pending = this.pendingToolQuestion;
+    const question = this.state.toolQuestion;
+    const turn = this.activeTurn;
+    if (pending?.id !== questionId || question?.id !== questionId || turn?.requestId !== question.requestId
+      || this.state.stopping) return;
+    if (Date.now() >= question.expiresAt) {
+      this.cancel(turn.requestId, publish);
+      return;
+    }
+    const response = readToolQuestionResponse(value, question.questions);
+    if (!response) return;
+    if ('cancelled' in response) {
+      this.cancel(turn.requestId, publish);
+      return;
+    }
+    this.update({ toolQuestion: undefined });
+    pending.respond(response);
+    publish();
+  }
+
+  private receiveToolQuestion(
+    turn: Turn, value: ToolQuestion, respond: (response: ToolQuestionResponse) => void, publish: PublishState,
+  ): void {
+    const { status, toolScope, stopping, runtime } = this.state;
+    const question = readToolQuestion(value);
+    if (this.activeTurn !== turn || stopping || turn.controller.signal.aborted || !question
+      || question.expiresAt <= Date.now() || this.pendingToolApproval || this.pendingToolQuestion
+      || status !== 'running' || runtime !== 'harness' || toolScope?.mode !== 'workspace') {
+      respond({ cancelled: true });
+      return;
+    }
+    this.pendingToolQuestion = { id: question.id, respond };
+    this.update({ toolQuestion: { ...question, requestId: turn.requestId } });
+    publish();
+  }
+
+  private closeToolQuestion(turn: Turn, id: string, outcome: ToolQuestionOutcome, publish: PublishState): void {
+    if (this.activeTurn !== turn || this.pendingToolQuestion?.id !== id) return;
+    this.pendingToolQuestion = undefined;
+    if (outcome !== 'answered') {
+      this.cancel(turn.requestId, publish);
+      return;
+    }
+    if (this.state.toolQuestion?.id === id) {
+      this.update({ toolQuestion: undefined });
+      publish();
+    }
   }
 
   /** 读取获准的引用。收到运行时确认后才保存用户消息并清空草稿。 */
@@ -458,8 +539,15 @@ export class ChatConversation {
       },
       approval: (request, decide) => this.receiveToolApproval(turn, request, decide, publish),
       approvalClosed: (id) => this.closeToolApproval(turn, id, publish),
+      question: (question, respond) => this.receiveToolQuestion(turn, question, respond, publish),
+      questionClosed: (id, outcome) => this.closeToolQuestion(turn, id, outcome, publish),
     });
     if (result.ok && !signal.aborted) accept();
+    if (result.turnChanges && turn.messageIndex !== undefined) {
+      const messages = [...this.state.messages];
+      messages[turn.messageIndex] = { ...messages[turn.messageIndex], turnChanges: result.turnChanges };
+      this.update({ messages });
+    }
     const context = this.state.runtime === 'harness'
       ? this.settleModelUsage(result.context ?? (result.ok ? UNKNOWN_CONTEXT : undefined))
       : undefined;
@@ -518,9 +606,12 @@ export class ChatConversation {
 
   /** 仅处理当前轮次，并在入队前暂存活动，避免使用未确认的历史位置。 */
   private receiveActivity(turn: Turn, value: ChatActivity, publish: PublishState): void {
-    if (this.activeTurn !== turn || this.state.runtime !== 'harness' || this.state.stopping) return;
+    if (this.activeTurn !== turn || this.state.runtime !== 'harness') return;
     const activity = readChatActivity(value);
     if (!activity) return;
+    // 停止期间只结算已存在且有落盘记录的写入卡片。
+    if (this.state.stopping && (!activity.change
+      || !turn.activities.some(({ id, status }) => id === activity.id && status === 'running'))) return;
     const next = upsertChatActivity(turn.activities, activity);
     if (next === turn.activities) return;
     this.setTurnActivities(turn, next);
@@ -528,10 +619,10 @@ export class ChatConversation {
   }
 
   /** 停止或异常结束时结算全部尚无结果的活动。 */
-  private settleActivities(turn: Turn, status: 'cancelled' | 'failed'): void {
+  private settleActivities(turn: Turn, status: 'cancelled' | 'failed', includeWrites = true): void {
     const settled: ChatActivity[] = [];
     const activities = turn.activities.map((activity) => {
-      if (activity.status !== 'running') return activity;
+      if (activity.status !== 'running' || (!includeWrites && isWriteActivity(activity.tool))) return activity;
       const terminal = {
         ...activity,
         status,
@@ -589,6 +680,7 @@ export class ChatConversation {
 
   /** 取消只忽略本轮的答复，明确回执是否入队以保留未受理的草稿。 */
   private stopTurn(turn: Turn, accepted: boolean, publish: PublishState, error?: string, context?: ContextUsage): void {
+    this.settleActivities(turn, 'cancelled');
     this.finishTurn({
       submission: this.recordSubmission(turn.requestId, accepted),
       status: error ? 'error' : 'idle',
@@ -604,8 +696,11 @@ export class ChatConversation {
     const pending = this.pendingToolApproval;
     this.pendingToolApproval = undefined;
     pending?.decide('cancelled');
+    const question = this.pendingToolQuestion;
+    this.pendingToolQuestion = undefined;
+    question?.respond({ cancelled: true });
     this.update({
-      authorization: undefined, toolApproval: undefined, activeRequestId: undefined, stopping: undefined,
+      authorization: undefined, toolApproval: undefined, toolQuestion: undefined, activeRequestId: undefined, stopping: undefined,
       ...(accepted && { submission: accepted }),
       ...patch,
     });

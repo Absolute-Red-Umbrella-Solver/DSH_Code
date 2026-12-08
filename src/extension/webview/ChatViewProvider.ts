@@ -6,6 +6,7 @@ import { pickWorkspaceChatFiles, WorkspaceChatFileError } from '../chat/Workspac
 import { copyChatCode, openChatExternalLink, openChatWorkspaceFile } from './chatMessageActions.ts';
 import { readChatRequest } from './readChatRequest.ts';
 import { renderChatPage } from './renderChatPage.ts';
+import type { TurnReviewActions } from './turnReviewActions.ts';
 
 const EDITOR_DRAFTS = {
   explainSelection: { source: 'selection', prompt: '请解释引用的代码选区。' },
@@ -13,26 +14,37 @@ const EDITOR_DRAFTS = {
   suggestSelection: { source: 'selection', prompt: '请为引用的代码选区给出修复建议。' },
 } as const satisfies Record<EditorContextAction, { source: 'selection' | 'activeFile'; prompt: string }>;
 
+type HostSettings = {
+  readonly configureApiKey?: () => Promise<void>;
+  readonly configureWorkspaceTools?: (canApply: () => boolean) => Promise<void>;
+};
+
 /** 负责聊天 Webview 的装载、消息路由和视图生命周期。会话状态由 ChatConversation 持有。 */
 export class ChatViewProvider implements WebviewViewProvider {
   private view: WebviewView | undefined;
   private pickingFiles = false;
   private configuringApiKey = false;
+  private configuringWorkspaceTools = false;
   private confirmingExternalLink = false;
   private sessionVersion = 0;
   private readonly assetsRoot: Uri;
   private readonly conversation: ChatConversation;
-  private readonly configureApiKey?: () => Promise<void>;
+  private readonly settings: HostSettings;
+  private turnReview?: TurnReviewActions;
 
   /**
    * @param assetsRoot 构建好的 Webview 资源目录。
    * @param conversation 由扩展宿主持有的单会话实例。
-   * @param configureApiKey Harness 模式的宿主设置入口；Webview 不接收密钥。
+   * @param settings Harness 模式的宿主设置入口；Webview 不接收密钥或直接更改工具权限。
    */
-  constructor(assetsRoot: Uri, conversation: ChatConversation, configureApiKey?: () => Promise<void>) {
+  constructor(assetsRoot: Uri, conversation: ChatConversation, settings: HostSettings = {}) {
     this.assetsRoot = assetsRoot;
     this.conversation = conversation;
-    this.configureApiKey = configureApiKey;
+    this.settings = settings;
+  }
+
+  setTurnReview(actions: TurnReviewActions): void {
+    this.turnReview = actions;
   }
 
   /**
@@ -111,6 +123,9 @@ export class ChatViewProvider implements WebviewViewProvider {
       case 'decideToolApproval':
         this.conversation.decideToolApproval(request.approvalId, request.decision, () => this.publishState());
         return;
+      case 'answerToolQuestion':
+        this.conversation.respondToQuestion(request.questionId, request.response, () => this.publishState());
+        return;
       case 'cancel':
         this.conversation.cancel(request.requestId, () => this.publishState());
         return;
@@ -120,11 +135,20 @@ export class ChatViewProvider implements WebviewViewProvider {
       case 'configureApiKey':
         await this.openApiKeySettings();
         return;
+      case 'configureWorkspaceTools':
+        await this.openWorkspaceToolSettings();
+        return;
       case 'openExternal':
         await this.confirmExternalLink(request.url);
         return;
       case 'openFile':
         await openChatWorkspaceFile(request.path);
+        return;
+      case 'openTurnDiff':
+        await this.turnReview?.openDiff(request.reviewId, request.path);
+        return;
+      case 'revertTurn':
+        await this.turnReview?.revert(request.reviewId);
         return;
       case 'copyCode':
         await copyChatCode(request.text);
@@ -178,12 +202,28 @@ export class ChatViewProvider implements WebviewViewProvider {
 
   /** 空闲时只打开一个宿主密码框，避免快速连点导致重复写入。 */
   private async openApiKeySettings(): Promise<void> {
-    if (!this.configureApiKey || this.configuringApiKey || this.conversation.busy) return;
+    const { configureApiKey } = this.settings;
+    if (!configureApiKey || this.configuringApiKey || this.conversation.busy) return;
     this.configuringApiKey = true;
     try {
-      await this.configureApiKey();
+      await configureApiKey();
     } finally {
       this.configuringApiKey = false;
+    }
+  }
+
+  /** 原生权限选择结束时，忽略旧界面、旧会话或忙碌期间的确认。 */
+  async openWorkspaceToolSettings(): Promise<void> {
+    const { configureWorkspaceTools } = this.settings;
+    if (!configureWorkspaceTools || this.configuringWorkspaceTools || this.conversation.busy
+      || this.conversation.snapshot.runtime !== 'harness') return;
+    this.configuringWorkspaceTools = true;
+    const version = this.sessionVersion;
+    const view = this.view;
+    try {
+      await configureWorkspaceTools(() => view === this.view && version === this.sessionVersion && !this.conversation.busy);
+    } finally {
+      this.configuringWorkspaceTools = false;
     }
   }
 

@@ -56,6 +56,26 @@ test('缺少目标时保留工具和理由，审批已超时则禁用按钮', ()
   assert.equal(html.match(/disabled=""/gu)?.length, 2);
 });
 
+test('命令审批按原样显示完整命令和工作目录，不使用写入卡片的路径占位', () => {
+  const commandApproval: PendingToolApproval = {
+    id: 'approval-command', requestId: running.activeRequestId!, callId: 'toolu_command', toolName: 'run_command',
+    paths: [],
+    command: { text: "Write-Output  '<fixture>'", directory: 'src/tests' },
+    reason: '运行验证', expiresAt: Date.now() + 60_000,
+  };
+  const state = readChatState({ type: 'state', state: {
+    ...running, toolApproval: commandApproval,
+    toolScope: { mode: 'workspace', folderName: 'example', writeEnabled: true, commandEnabled: true },
+  } });
+  assert.ok(state?.toolApproval);
+  const html = renderToStaticMarkup(createElement(ChatToolApproval, { approval: state.toolApproval, decide: () => {} }));
+  assert.match(html, /工作区命令审批/u);
+  assert.match(html, /以本机用户权限运行，可访问工作区外的文件和网络。文件改动无法通过面板撤销。/u);
+  assert.match(html, /<pre aria-label="待执行命令"[^>]*><code>Write-Output {2}&#x27;&lt;fixture&gt;&#x27;<\/code><\/pre><p>工作目录 <code dir="ltr">src\/tests<\/code>/u);
+  assert.doesNotMatch(html, /未提供目标路径|<fixture>/u);
+  assert.match(html, /拒绝<\/button>[\s\S]*允许一次<\/button>/u);
+});
+
 test('界面仅在当前 Harness 轮次接收有效的工具审批', () => {
   assert.equal(readChatState({ type: 'state', state: running }), running);
   const unknownTarget = { ...running, toolApproval: { ...approval, callId: undefined, paths: [] } };

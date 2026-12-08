@@ -80,6 +80,38 @@ test('停止立即取消进行中的工具，迟来的工具结果不能改写�
   assert.deepEqual(conversation.snapshot.toolScope, isolated);
 });
 
+test('停止等待已落盘写入的确认，其余写卡片结算为取消', async () => {
+  let receiveEvents!: (events: PromptEvents) => void;
+  const started = new Promise<PromptEvents>((resolve) => { receiveEvents = resolve; });
+  let finishTurn!: (result: PromptResult) => void;
+  const running = new Promise<PromptResult>((resolve) => { finishTurn = resolve; });
+  const write = { id: 'write-1', tool: 'write', summary: '写入文件', files: ['new.ts'], status: 'running' } satisfies ChatActivity;
+  const edit = { ...write, id: 'edit-1', tool: 'edit', summary: '编辑文件' } satisfies ChatActivity;
+  const written = { ...write, status: 'succeeded', change: { operation: 'create', added: 2, removed: 0 } } satisfies ChatActivity;
+  const conversation = new ChatConversation(async (_input, accept, _reset, _signal, events) => {
+    accept();
+    assert.ok(events);
+    events.activity(write);
+    events.activity(edit);
+    receiveEvents(events);
+    return running;
+  }, { runtime: 'harness' });
+  const pending = conversation.submit('turn-1', '写入文件', () => {});
+  const events = await started;
+  conversation.cancel('turn-1', () => {});
+  assert.deepEqual(conversation.snapshot.messages[0].activities, [write, edit]);
+  events.activity(written);
+  events.activity({ ...edit, status: 'succeeded' });
+  events.activity({ ...written, id: 'another-turn' });
+  finishTurn({ ok: false, error: '本轮已停止。' });
+  await pending;
+
+  assert.equal(conversation.snapshot.stopping, undefined);
+  assert.deepEqual(conversation.snapshot.messages[0].activities, [
+    written, { ...edit, status: 'cancelled', reason: '本轮已停止。' },
+  ]);
+});
+
 test('执行器退出时将无结果的活动结算为失败并保留聊天错误', async () => {
   const conversation = new ChatConversation(async (_input, accept, _reset, _signal, events) => {
     accept();

@@ -40,6 +40,21 @@
         "title": "DSH Code: 运行诊断"
       },
       {
+        "command": "dshCode.configureWorkspaceTools",
+        "title": "DSH Code: 配置工作区工具",
+        "enablement": "(isWorkspaceTrusted || !isWorkspaceTrustEnabled) && workbenchState != empty && !remoteName && !isWeb"
+      },
+      {
+        "command": "dshCode.openTurnDiff",
+        "title": "DSH Code: 查看本轮修改",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "dshCode.revertTurn",
+        "title": "DSH Code: 撤销本轮修改",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
         "command": "dshCode.attachSelection",
         "title": "DSH Code: 引用选区",
         "enablement": "isWorkspaceTrusted"
@@ -132,6 +147,12 @@
           "default": false,
           "scope": "machine",
           "description": "在受信任的本地首个工作区文件夹启用逐次审批写入。下一轮生效。"
+        },
+        "dshCode.workspace.command": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "允许在受信任的本地工作区逐次审批命令。命令以本机用户权限执行，不受文件或网络沙箱约束。下一轮生效。"
         }
       }
     },

@@ -7,6 +7,7 @@
 
 .chat-activity-timeline__items, .chat-activity__files {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   margin: 0;
   padding: 0;
@@ -60,7 +61,7 @@
   white-space: nowrap;
 }
 
-.chat-activity[open] .chat-activity__summary-text {
+.chat-activity[open]:not(.chat-activity--write) .chat-activity__summary-text {
   overflow-wrap: anywhere;
   white-space: normal;
 }
@@ -94,6 +95,7 @@
 
 .chat-activity__detail {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   padding: 4px 7px 6px;
   border-top: 1px solid var(--dsh-border);
@@ -117,6 +119,64 @@
 
 .chat-activity__files code {
   font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.chat-activity__counts {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-activity__added {
+  color: var(--vscode-gitDecoration-addedResourceForeground, #287245);
+}
+
+.chat-activity__removed {
+  color: var(--vscode-gitDecoration-deletedResourceForeground, #b6241b);
+}
+
+.chat-turn-review {
+  display: grid;
+  gap: 2px;
+  margin-top: 6px;
+  color: var(--dsh-muted);
+  font-size: 11px;
+}
+
+.chat-turn-review__header {
+  display: flex;
+  min-height: 24px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 7px;
+}
+
+.chat-turn-review__undo {
+  flex: none;
+  margin-inline-start: auto;
+}
+
+.chat-activity__diff {
+  display: grid;
+  grid-template-columns: 13px minmax(0, 1fr);
+  align-items: start;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--vscode-textLink-foreground, var(--dsh-accent));
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.chat-activity__diff code {
+  overflow-wrap: anywhere;
+}
+
+.chat-activity__diff:hover code {
+  text-decoration: underline;
 }
 
 @keyframes chat-activity-spin {

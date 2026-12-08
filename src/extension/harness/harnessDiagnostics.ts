@@ -1,12 +1,12 @@
 import type { Readable } from 'node:stream';
-import type { ToolApprovalOutcome, WriteToolName } from '../../shared/protocol/toolApproval.ts';
+import type { ToolApprovalName, ToolApprovalOutcome } from '../../shared/protocol/toolApproval.ts';
 import type { HarnessLaunch } from './readHarnessLaunch.ts';
 
 const STDERR_LINES = 200;
 const MAX_LINE_LENGTH = 8_192;
 const HIDDEN = '[已脱敏]';
 const MAX_APPROVAL_AUDIT = 100;
-type ApprovalAudit = { readonly toolName: WriteToolName; readonly outcome: ToolApprovalOutcome; readonly at: number };
+type ApprovalAudit = { readonly toolName: ToolApprovalName; readonly outcome: ToolApprovalOutcome; readonly at: number };
 
 /**
  * 保留工作进程最近的已脱敏诊断。每个 stderr 流独立处理 UTF-8 分块和对应轮次的凭据。
@@ -33,7 +33,7 @@ export class HarnessDiagnostics {
   }
 
   /** 审批诊断只保存工具名、结果和时间，不保存理由、路径或正文。 */
-  recordApproval(toolName: WriteToolName, outcome: ToolApprovalOutcome): void {
+  recordApproval(toolName: ToolApprovalName, outcome: ToolApprovalOutcome): void {
     this.approvals.push({ toolName, outcome, at: Date.now() });
     if (this.approvals.length > MAX_APPROVAL_AUDIT) this.approvals.shift();
   }
@@ -86,7 +86,9 @@ export class HarnessDiagnostics {
 }
 
 /** 覆盖工作进程收到的凭据、端点和证书配置值，包括 URI 或 JSON 转义形式。 */
-export function createHarnessRedactor(env: NodeJS.ProcessEnv): (line: string) => string {
+export function createHarnessRedactor(
+  env: NodeJS.ProcessEnv, { redactAssignments = true } = {},
+): (line: string) => string {
   const secretValues = [env.DEEPSEEK_API_KEY, env.DEEPSEEK_BASE_URL, env.NODE_EXTRA_CA_CERTS]
     .filter((value): value is string => Boolean(value?.trim()))
     .flatMap((value) => [value, value.trim(), JSON.stringify(value).slice(1, -1), encodeURIValue(value)]);
@@ -94,9 +96,10 @@ export function createHarnessRedactor(env: NodeJS.ProcessEnv): (line: string) =>
   return (line) => {
     let text = line.replace(/\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]/g, '');
     // CLI 可打印环境或请求头。整行隐藏可以覆盖引号、任意格式的值和连接凭据。
-    if (/\b(?:env|environment|authorization|proxy-authorization|x-api-key|api[_-]?key|password|secret|token)["']?\s*[:=]/i.test(text)
-      || /\b[A-Z_][A-Z0-9_]+["']?\s*=/.test(text)
-      || /["'][A-Z_][A-Z0-9_]+["']\s*:/.test(text)) return HIDDEN;
+    if (/\b(?:authorization|proxy-authorization|x-api-key|api[_-]?key|password|secret|token)["']?\s*[:=]/i.test(text)
+      || (redactAssignments && (/\b(?:env|environment)["']?\s*[:=]/i.test(text)
+        || /\b[A-Z_][A-Z0-9_]+["']?\s*=/.test(text)
+        || /["'][A-Z_][A-Z0-9_]+["']\s*:/.test(text)))) return HIDDEN;
     // 先隐藏完整的带查询或用户信息的链接，再替换已知端点，避免残留查询参数。
     text = text.replace(/https?:\/\/[^\s"'<>]*[@?][^\s"'<>]*/gi, HIDDEN);
     for (const literal of literals) text = text.replaceAll(literal, HIDDEN);

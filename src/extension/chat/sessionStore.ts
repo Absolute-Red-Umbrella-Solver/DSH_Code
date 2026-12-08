@@ -15,7 +15,9 @@ import {
 } from '../../shared/protocol/chat.ts';
 import { readChatImageLabels } from '../../shared/protocol/chatImages.ts';
 import { readChatTokenUsage } from '../../shared/protocol/chatUsage.ts';
-import { MAX_TURN_ACTIVITIES, readChatActivity } from '../../shared/protocol/toolActivity.ts';
+import { MAX_TURN_ACTIVITIES, readStoredChatActivity } from '../../shared/protocol/toolActivity.ts';
+import { readChatTurnChanges } from '../../shared/protocol/turnChanges.ts';
+import { readWorkspaceVersionCache, type WorkspaceVersionCache } from '../harness/workspace/workspaceReadVersions.ts';
 
 const VERSION = 1;
 const SAVE_DELAY_MS = 200;
@@ -29,7 +31,11 @@ export type ChatTranscript = Pick<ChatState, 'runtime' | 'modelId' | 'reasoningE
 };
 
 export type StoredChatSession = ChatTranscript & {
-  readonly runtimeSession?: { readonly sessionId: string; readonly credentialIdentity: string };
+  readonly runtimeSession?: {
+    readonly sessionId: string;
+    readonly credentialIdentity: string;
+    readonly workspaceVersions?: WorkspaceVersionCache;
+  };
 };
 
 /** 单个 VS Code 存储目录中的当前对话记录。 */
@@ -152,6 +158,7 @@ function serializeRecord(session: StoredChatSession): string {
     runtimeSession: runtimeSession && {
       sessionId: runtimeSession.sessionId,
       credentialIdentity: runtimeSession.credentialIdentity,
+      workspaceVersions: readWorkspaceVersionCache(runtimeSession.workspaceVersions),
     },
   };
   const retained: ChatMessage[] = [];
@@ -208,7 +215,9 @@ function readRuntimeSession(value: unknown): StoredChatSession['runtimeSession']
   if (isRecord(value)
     && typeof value.sessionId === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(value.sessionId)
     && typeof value.credentialIdentity === 'string' && /^[a-f0-9]{64}$/u.test(value.credentialIdentity)) {
-    return { sessionId: value.sessionId, credentialIdentity: value.credentialIdentity };
+    const workspaceVersions = readWorkspaceVersionCache(value.workspaceVersions);
+    return { sessionId: value.sessionId, credentialIdentity: value.credentialIdentity,
+      ...(workspaceVersions && { workspaceVersions }) };
   }
 }
 
@@ -222,10 +231,13 @@ function readMessage(value: unknown): ChatMessage | undefined {
   if (value.images !== undefined && (!images || value.role !== 'user')) return;
   const activities = readActivities(value.activities);
   if (value.activities !== undefined && (!activities || value.role !== 'user')) return;
+  const turnChanges = readChatTurnChanges(value.turnChanges);
+  if (value.turnChanges !== undefined && (!turnChanges || value.role !== 'user')) return;
   return {
     role: value.role, content: value.content, demo: value.demo, files,
     ...(images?.length && { images }),
     ...(activities?.length && { activities }),
+    ...(turnChanges && { turnChanges }),
   };
 }
 
@@ -234,7 +246,7 @@ function readActivities(value: unknown): ChatMessage['activities'] {
   if (!Array.isArray(value) || value.length > MAX_TURN_ACTIVITIES) return;
   const activities = [];
   for (const item of value) {
-    const activity = readChatActivity(item);
+    const activity = readStoredChatActivity(item);
     if (!activity) return;
     if (activity.status !== 'running') activities.push(activity);
   }

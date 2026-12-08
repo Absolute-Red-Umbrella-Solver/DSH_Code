@@ -36,19 +36,32 @@ export function ChatToolApproval({ approval, decide }: {
 
   const disabled = submitted || seconds === 0;
   const status = submitted ? "已提交决定" : "审批已超时";
+  const isCommand = approval.toolName === "run_command";
   return (
     <section aria-labelledby="tool-approval-heading" className="permission-prompt chat-tool-approval">
       <h2 className="permission-prompt__heading" id="tool-approval-heading">
         <ShieldAlert aria-hidden="true" size={15} />
-        工作区写入审批
+        {isCommand ? "工作区命令审批" : "工作区写入审批"}
       </h2>
+      {isCommand && (
+        <p className="chat-tool-approval__notice">以本机用户权限运行，可访问工作区外的文件和网络。文件改动无法通过面板撤销。</p>
+      )}
       <div aria-label="审批详情" className="chat-tool-approval__details" role="group" tabIndex={0}>
-        <p>工具 <code>{approval.toolName}</code></p>
-        {approval.paths.length > 0 ? (
-          <ul aria-label="目标文件" className="chat-tool-approval__paths">
-            {approval.paths.map((path) => <li key={path}><code>{path}</code></li>)}
-          </ul>
-        ) : <p>未提供目标路径</p>}
+        {isCommand ? (
+          <>
+            <pre aria-label="待执行命令" className="chat-tool-approval__command" dir="ltr"><code>{approval.command.text}</code></pre>
+            <p>工作目录 <code dir="ltr">{approval.command.directory}</code></p>
+          </>
+        ) : (
+          <>
+            <p>工具 <code>{approval.toolName}</code></p>
+            {approval.paths.length > 0 ? (
+              <ul aria-label="目标文件" className="chat-tool-approval__paths">
+                {approval.paths.map((path) => <li key={path}><code>{path}</code></li>)}
+              </ul>
+            ) : <p>未提供目标路径</p>}
+          </>
+        )}
         <p>模型理由 {approval.reason}</p>
       </div>
       <div className="chat-tool-approval__footer">

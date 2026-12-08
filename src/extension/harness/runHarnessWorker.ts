@@ -1,25 +1,37 @@
 import { fork } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import type { ChatActivity } from '../../shared/protocol/chat.ts';
 import { readChatActivity } from '../../shared/protocol/toolActivity.ts';
 import {
-  isToolApprovalOutcome, readToolApprovalRequest, type ToolApprovalOutcome, type ToolApprovalRequest,
+  isToolApprovalOutcome, isWriteToolName, readToolApprovalRequest, type ToolApprovalOutcome, type ToolApprovalRequest,
 } from '../../shared/protocol/toolApproval.ts';
+import { WORKSPACE_COMMAND_TOOL } from '../../shared/protocol/workspaceCommand.ts';
+import { readChatTurnChanges } from '../../shared/protocol/turnChanges.ts';
+import {
+  isToolQuestionOutcome, readToolQuestion, readToolQuestionResponse,
+  type ToolQuestion, type ToolQuestionOutcome, type ToolQuestionResponse,
+} from '../../shared/protocol/userQuestion.ts';
 import type { HarnessDiagnostics } from './harnessDiagnostics.ts';
 import type { HarnessLaunch } from './readHarnessLaunch.ts';
+import { TurnSnapshotStore } from './snapshots/turnSnapshots.ts';
 import type { HarnessWorkerCommand, HarnessWorkerMessage, HarnessWorkerReply, HarnessWorkerRequest } from './workerProtocol.ts';
+import { readWorkspaceVersionEntries } from './workspace/workspaceReadVersions.ts';
 
 const TURN_TIMEOUT_MS = 180_000;
 // SDK 的 shutdown、EOF 和终止阶梯最多等待约 13 秒，需要留出关闭及 IPC 缓冲时间。
 const SHUTDOWN_GRACE_MS = 20_000;
 const CANCELLED = 'Harness 工作进程已取消。';
 const SHUTDOWN_UNCONFIRMED = '停止时未能确认 Harness 子进程已退出。';
-type WorkerTurn = Pick<HarnessWorkerRequest, 'modelId' | 'reasoningEffort' | 'prompt' | 'images' | 'sessionId'>;
+type WorkerTurn = Pick<HarnessWorkerRequest, 'modelId' | 'reasoningEffort' | 'prompt' | 'images' | 'sessionId' | 'workspaceVersions'>;
 type WorkerOptions = {
   readonly env?: NodeJS.ProcessEnv;
   readonly onAccepted: (sessionId: string) => void;
   readonly onActivity?: (activity: ChatActivity) => void;
   readonly onApproval?: (request: ToolApprovalRequest, decide: (outcome: ToolApprovalOutcome) => void) => void;
   readonly onApprovalClosed?: (id: string) => void;
+  readonly approveTargets?: (root: string, paths: readonly string[]) => boolean;
+  readonly onQuestion?: (question: ToolQuestion, respond: (response: ToolQuestionResponse) => void) => void;
+  readonly onQuestionClosed?: (id: string, outcome: ToolQuestionOutcome) => void;
   readonly signal?: AbortSignal;
   readonly diagnostics?: HarnessDiagnostics;
 };
@@ -33,16 +45,23 @@ type WorkerOptions = {
 export async function runHarnessWorker(
   launch: HarnessLaunch,
   turn: WorkerTurn,
-  { env = process.env, onAccepted, onActivity, onApproval, onApprovalClosed, signal, diagnostics }: WorkerOptions,
+  { env = process.env, onAccepted, onActivity, onApproval, onApprovalClosed, approveTargets,
+    onQuestion, onQuestionClosed, signal, diagnostics }: WorkerOptions,
 ): Promise<HarnessWorkerReply> {
   if (signal?.aborted) return { ok: false, error: CANCELLED };
   if (!env.DEEPSEEK_API_KEY?.trim()) {
     return { ok: false, error: '请在侧栏设置 DeepSeek API Key，或在启动 VS Code 前设置 DEEPSEEK_API_KEY。' };
   }
 
-  const { nodeExecutable, workerEntry, cwd, dshHome, cliEntry, processCwd, workspacePlugin, workspaceWrite } = launch;
-  const request: HarnessWorkerRequest = { ...turn, cwd, dshHome, cliEntry, processCwd, workspacePlugin, workspaceWrite };
-  const workerEnv = pickWorkerEnv(env);
+  const {
+    nodeExecutable, workerEntry, cwd, dshHome, cliEntry, processCwd, workspacePlugin, workspaceWrite, workspaceCommand, snapshotRoot,
+  } = launch;
+  if (workspaceWrite && !snapshotRoot) return { ok: false, error: '缺少本轮快照目录，工作区写入未开启。' };
+  const snapshot = workspaceWrite && snapshotRoot ? { root: snapshotRoot, id: randomUUID() } : undefined;
+  const request: HarnessWorkerRequest = {
+    ...turn, cwd, dshHome, cliEntry, processCwd, workspacePlugin, workspaceWrite, workspaceCommand, snapshot,
+  };
+  const workerEnv = pickWorkerEnv(env, workspaceCommand);
   diagnostics?.recordLaunch(launch);
   const child = fork(workerEntry, [], {
     cwd: processCwd ?? cwd,
@@ -62,6 +81,36 @@ export async function runHarnessWorker(
     let closed = false;
     let pendingApproval: ToolApprovalRequest | undefined;
     let approvalAnswered = false;
+    let pendingQuestion: ToolQuestion | undefined;
+    let questionAnswered = false;
+
+    function closeQuestion(outcome: ToolQuestionOutcome): void {
+      const pending = pendingQuestion;
+      if (!pending) return;
+      pendingQuestion = undefined;
+      onQuestionClosed?.(pending.id, outcome);
+    }
+
+    function receiveQuestion(question: ToolQuestion): void {
+      if (pendingQuestion || stopReason || !child.connected) return;
+      pendingQuestion = question;
+      questionAnswered = false;
+      const respond = (value: ToolQuestionResponse) => {
+        if (pendingQuestion !== question || questionAnswered || !child.connected || stopReason) return;
+        const response = readToolQuestionResponse(value, question.questions);
+        if (!response) return;
+        questionAnswered = true;
+        const command: HarnessWorkerCommand = {
+          type: 'questionDecision', id: question.id,
+          response: signal?.aborted || Date.now() >= question.expiresAt ? { cancelled: true } : response,
+        };
+        child.send(command, (error) => {
+          if (error) stop('无法将澄清答案发送给 Harness 工作进程。');
+        });
+      };
+      if (onQuestion && !pendingApproval) onQuestion(question, respond);
+      else respond({ cancelled: true });
+    }
 
     function closeApproval(outcome: ToolApprovalOutcome): void {
       const pending = pendingApproval;
@@ -78,6 +127,8 @@ export async function runHarnessWorker(
       const decide = (outcome: ToolApprovalOutcome) => {
         if (pendingApproval !== approval || approvalAnswered || !child.connected || stopReason) return;
         approvalAnswered = true;
+        if (outcome === 'allowed-once' && isWriteToolName(approval.toolName) && approveTargets
+          && !approveTargets(cwd, approval.paths)) outcome = 'rejected';
         const command: HarnessWorkerCommand = {
           type: 'approvalDecision',
           id: approval.id,
@@ -87,7 +138,7 @@ export async function runHarnessWorker(
           if (error) stop('无法将审批结果发送给 Harness 工作进程。');
         });
       };
-      if (onApproval) onApproval(approval, decide);
+      if (onApproval && !pendingQuestion) onApproval(approval, decide);
       else decide('rejected');
     }
 
@@ -117,16 +168,21 @@ export async function runHarnessWorker(
       if (!message || typeof message !== 'object') return;
       if ('type' in message) {
         if (message.type === 'activity') {
-          if (!workspacePlugin || stopReason || signal?.aborted || !onActivity) return;
+          if (!workspacePlugin || !onActivity) return;
           const activity = readChatActivity(message.activity);
-          if (activity) onActivity(activity);
+          if (activity?.tool === WORKSPACE_COMMAND_TOOL && !workspaceCommand) return;
+          if (activity && (!stopReason || stopReason === CANCELLED && workspaceWrite && activity.change)) {
+            onActivity(activity);
+          }
           return;
         }
         if (message.type === 'approval') {
-          if (workspaceWrite && workspacePlugin && typeof message.sessionId === 'string' && message.sessionId
+          if (workspacePlugin && typeof message.sessionId === 'string' && message.sessionId
             && (sessionId === undefined || sessionId === message.sessionId)) {
             const approval = readToolApprovalRequest(message.request);
-            if (approval) receiveApproval(approval);
+            if (approval && (approval.toolName === WORKSPACE_COMMAND_TOOL ? workspaceCommand : workspaceWrite)) {
+              receiveApproval(approval);
+            }
           }
           return;
         }
@@ -135,26 +191,44 @@ export async function runHarnessWorker(
             && isToolApprovalOutcome(message.outcome)) closeApproval(message.outcome);
           return;
         }
+        if (message.type === 'question') {
+          if (workspacePlugin && typeof message.sessionId === 'string' && message.sessionId
+            && (sessionId === undefined || sessionId === message.sessionId)) {
+            const question = readToolQuestion(message.question);
+            if (question) receiveQuestion(question);
+          }
+          return;
+        }
+        if (message.type === 'questionResolved') {
+          if (pendingQuestion?.id === message.id && isToolQuestionOutcome(message.outcome)) closeQuestion(message.outcome);
+          return;
+        }
         if (message.type !== 'accepted' || typeof message.sessionId !== 'string'
           || !message.sessionId || sessionId !== undefined) return;
         sessionId = message.sessionId;
         onAccepted(sessionId);
       } else if (typeof message.ok === 'boolean') {
-        reply = message;
+        const { workspaceVersions, ...result } = message;
+        const entries = workspacePlugin && message.ok && message.sessionId === sessionId
+          ? readWorkspaceVersionEntries(workspaceVersions) : undefined;
+        reply = entries?.length ? { ...result, workspaceVersions: entries } : result;
       }
     });
-    child.once('close', (code) => {
+    child.once('close', async (code) => {
       closed = true;
       closeApproval('cancelled');
+      closeQuestion('cancelled');
       clearTimeout(deadline);
       clearTimeout(forceStop);
       signal?.removeEventListener('abort', abort);
+      const shutdownFailed = Boolean(stopReason && child.pid && code !== 0)
+        || reply?.ok === false && reply.shutdownFailed === true;
+      // 即使模型回复失败或用户停止，本轮已确认的落盘操作也必须可审阅。
+      const turnChanges = snapshot && await finalizeTurnReview(snapshot, cwd, shutdownFailed);
       if (!stopReason && code === 0 && reply) {
-        resolve(reply);
+        resolve(turnChanges ? { ...reply, turnChanges } : reply);
       } else {
         const acknowledged = sessionId ?? (reply?.ok || reply?.accepted ? reply.sessionId : undefined);
-        const shutdownFailed = Boolean(stopReason && child.pid && code !== 0)
-          || reply?.ok === false && reply.shutdownFailed === true;
         resolve({
           ok: false,
           error: shutdownFailed
@@ -165,6 +239,7 @@ export async function runHarnessWorker(
           accepted: acknowledged ? true : undefined,
           ...(reply?.usage && { usage: reply.usage }),
           ...(reply?.modelContext && { modelContext: reply.modelContext }),
+          ...(turnChanges && { turnChanges }),
         });
       }
     });
@@ -175,12 +250,20 @@ export async function runHarnessWorker(
   });
 }
 
+async function finalizeTurnReview(snapshot: NonNullable<HarnessWorkerRequest['snapshot']>, cwd: string, shutdownFailed: boolean) {
+  const store = new TurnSnapshotStore(snapshot.root, cwd);
+  const summary = await (shutdownFailed ? store.read(snapshot.id) : store.complete(snapshot.id))
+    .catch(() => store.read(snapshot.id).catch(() => undefined));
+  return readChatTurnChanges(summary);
+}
+
 /** 不把工作区环境、浏览器令牌、NODE_OPTIONS 或其他应用凭据传给工作进程。 */
-function pickWorkerEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function pickWorkerEnv(env: NodeJS.ProcessEnv, commandEnabled?: true): NodeJS.ProcessEnv {
   return {
-    SystemRoot: env.SystemRoot,
+    SystemRoot: env.SystemRoot ?? process.env.SystemRoot,
     DEEPSEEK_API_KEY: env.DEEPSEEK_API_KEY,
     DEEPSEEK_BASE_URL: env.DEEPSEEK_BASE_URL,
     NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS,
+    DSH_CODE_COMMAND_PATH: commandEnabled ? process.env.Path ?? process.env.PATH : undefined,
   };
 }

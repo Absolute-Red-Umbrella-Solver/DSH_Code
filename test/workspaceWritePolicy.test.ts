@@ -4,10 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { MAX_WORKSPACE_FILE_BYTES, WorkspaceFiles, workspaceRelativePath } from '../src/extension/harness/workspace/workspaceFiles.ts';
+import { WorkspaceReadVersions } from '../src/extension/harness/workspace/workspaceReadVersions.ts';
+import { grep as grepWorkspace, read as readWorkspace } from '../src/extension/harness/workspace/workspaceToolOperations.ts';
 import { installWorkspaceWritePolicy, type WorkspaceWriteContext } from '../src/extension/harness/workspace/workspaceWritePolicy.ts';
 
 type Execution = {
   readonly name: string;
+  readonly callId: string;
   readonly arguments: object;
   readonly token: symbol;
   readonly signal: AbortSignal;
@@ -22,7 +25,7 @@ const write = (file_path: string, content = 'approved\n') => ({
 });
 
 function execution(name: string, args: object, signal = new AbortController().signal): Execution {
-  return { name, arguments: args, signal, token: Symbol(name), agent: { session: {} } };
+  return { name, callId: `call-${name}`, arguments: args, signal, token: Symbol(name), agent: { session: {} } };
 }
 
 function mockRegistry(sandboxMode: string) {
@@ -61,12 +64,26 @@ function mockRegistry(sandboxMode: string) {
       const listener = listeners.get(`fs/${value.name}-intent`) as (target: Target, actor: Execution) => Promise<Intent>;
       return listener(actual, value);
     },
+    observed(value: Execution, actual: Target, version: string): void {
+      const listener = listeners.get('fs/observed') as (target: Target, observation: unknown, actor: Execution) => void;
+      listener(actual, { kind: 'present', version }, value);
+    },
+    post(value: Execution, isError = false): Promise<Decision> {
+      const listener = listeners.get('tools/post-execute') as (
+        exec: Execution, result: { isError: boolean }, next: () => Promise<Decision>,
+      ) => Promise<Decision>;
+      return listener(value, { isError }, async () => ({ kind: 'accept' }));
+    },
+    done(value: Execution): void {
+      const listener = listeners.get('tools/result') as (exec: Execution) => void;
+      listener(value);
+    },
     guard(value: Execution): string | undefined { return guard(value); },
     setStandingMode(mode: string): void { standingMode = mode; },
   };
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, recording?: Parameters<typeof installWorkspaceWritePolicy>[3]) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-write-policy-')));
   const cleanups: (() => Promise<void>)[] = [];
   t.after(async () => {
@@ -76,9 +93,10 @@ async function fixture(t: TestContext) {
   const target = (path: string): Target => ({ targetKey: join(root, path), displayPath: join(root, path) });
   const files = await WorkspaceFiles.open(root);
   const registry = mockRegistry('read-only');
-  installWorkspaceWritePolicy(registry.ctx, files);
+  const versions = new WorkspaceReadVersions();
+  installWorkspaceWritePolicy(registry.ctx, files, versions, recording);
   return {
-    root, target, registry, files, cleanups,
+    root, target, registry, files, cleanups, versions,
     async addFile(path: string, value: string | Buffer) {
       const absolute = join(root, path);
       await writeFile(absolute, value, { flag: 'wx' });
@@ -215,4 +233,104 @@ test('编辑只接受有界的字面替换，并保留可识别的文本格式',
   const correct = edit('crlf.txt', 'initial\nline', 'replaced', false);
   assert.equal((await registry.pre(correct)).kind, 'allow');
   assert.ok((await registry.intent(correct, target('crlf.txt'))).version);
+});
+
+test('写入审批前拒绝已读取或命中文件的版本变化，重新读取后可继续', async (t) => {
+  const { files, registry, versions, addFile } = await fixture(t);
+  const direct = await addFile('read.txt', 'read before\n');
+  const searched = await addFile('grep.txt', 'grep before\n');
+  const unobserved = await addFile('other.txt', 'nothing\n');
+  const signal = new AbortController().signal;
+  await readWorkspace(files, { filePath: 'read.txt' }, signal, versions);
+  await grepWorkspace(files, { pattern: 'grep before' }, signal, versions);
+  await writeFile(direct, 'read update\n');
+  await writeFile(searched, 'grep update\n');
+  await writeFile(unobserved, 'changed\n');
+  for (const path of ['read.txt', 'grep.txt']) {
+    assert.match((await registry.pre(execution('write', write(path)))).reason ?? '', /changed since the model last read/);
+    await readWorkspace(files, { filePath: path }, signal, versions);
+    assert.equal((await registry.pre(execution('write', write(path)))).kind, 'allow');
+  }
+  assert.equal((await registry.pre(execution('write', write('other.txt')))).kind, 'allow');
+});
+
+test('文件观察容量在审批前校验，已登记文件可继续写入', async (t) => {
+  const { files, registry, versions, addFile } = await fixture(t);
+  await addFile('seen.txt', 'original\n');
+  const seen = await files.readVersioned('seen.txt', new AbortController().signal);
+  versions.remember('seen.txt', seen);
+  for (let index = 1; index <= 1_023; index++) versions.remember(`fixture-${index}.txt`, seen);
+  assert.equal((await registry.pre(execution('write', write('seen.txt')))).kind, 'allow');
+  assert.match((await registry.pre(execution('write', write('fresh.txt')))).reason ?? '', /file observation limit/);
+});
+
+test('快照失败时拒绝原生写意图并保留磁盘原文', async (t) => {
+  const { registry, target, addFile } = await fixture(t, {
+    journal: {
+      async prepare(path, before, after) {
+        assert.deepEqual([path, before, after], ['kept.txt', 'original\n', 'approved\n']);
+        throw new Error('snapshot fixture unavailable');
+      },
+      async record() { assert.fail('No recording without a pre-write snapshot'); },
+    },
+    async activity() { assert.fail('No completed activity without a pre-write snapshot'); },
+  });
+  const file = await addFile('kept.txt', 'original\n');
+  const request = execution('write', write('kept.txt'));
+  assert.equal((await registry.pre(request)).kind, 'allow');
+  await assert.rejects(registry.intent(request, target('kept.txt')), /Cannot save the pre-write snapshot/);
+  assert.equal(await readFile(file, 'utf8'), 'original\n');
+});
+
+test('原生写入已落盘时记录准确增删行，即使 SDK 随后报告取消', async (t) => {
+  const recorded: unknown[] = [];
+  const { files, registry, target, versions, addFile } = await fixture(t, {
+    journal: {
+      async prepare(path, before, after) { recorded.push(['prepared', path, before, after]); },
+      async record(path, after, actual) {
+        assert.ok(actual.stats);
+        recorded.push(['written', path, after, actual.absolute]);
+      },
+    },
+    async activity(callId, path, change) { recorded.push(['activity', callId, path, change]); },
+  });
+  const before = 'keep\r\nbefore\r\n';
+  const after = 'keep\r\nafter\r\nnew\r\n';
+  const file = await addFile('changed.txt', before);
+  const controller = new AbortController();
+  const request = execution('write', write('changed.txt', after), controller.signal);
+  await readWorkspace(files, { filePath: 'changed.txt' }, request.signal, versions);
+  assert.equal((await registry.pre(request)).kind, 'allow');
+  assert.deepEqual(recorded, []);
+  await registry.intent(request, target('changed.txt'));
+  assert.deepEqual(recorded, [['prepared', 'changed.txt', before, after]]);
+  await writeFile(file, after);
+  registry.observed(request, target('changed.txt'), (await registry.ctx.fs.stat(target('changed.txt'), request.signal))!.version);
+  controller.abort();
+  assert.equal((await registry.post(request, true)).kind, 'accept');
+  registry.done(request);
+  assert.deepEqual(recorded, [
+    ['prepared', 'changed.txt', before, after],
+    ['written', 'changed.txt', after, file],
+    ['activity', 'call-write', 'changed.txt', { operation: 'update', added: 2, removed: 1 }],
+  ]);
+  assert.equal((await registry.pre(execution('write', write('changed.txt', 'next\r\n')))).kind, 'allow');
+  await writeFile(file, 'user saved\r\n');
+  assert.match((await registry.pre(execution('write', write('changed.txt', 'next\r\n')))).reason ?? '',
+    /changed after the model wrote/);
+  await readWorkspace(files, { filePath: 'changed.txt' }, new AbortController().signal, versions);
+  assert.match((await registry.pre(execution('write', write('changed.txt', 'next\r\n')))).reason ?? '',
+    /Start another turn to edit this file/);
+});
+
+test('澄清等待期间暂停写入，开始写入后不再发起澄清', async (t) => {
+  const { registry, target } = await fixture(t);
+  const question = execution('ask_user_question', {});
+  assert.equal((await registry.pre(question)).kind, 'allow');
+  const request = execution('write', write('after-question.txt'));
+  assert.match((await registry.pre(request)).reason ?? '', /Wait for the user to answer/);
+  registry.done(question);
+  assert.equal((await registry.pre(request)).kind, 'allow');
+  await registry.intent(request, target('after-question.txt'));
+  assert.match((await registry.pre(execution('ask_user_question', {}))).reason ?? '', /before starting any workspace write/);
 });

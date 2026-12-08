@@ -1,7 +1,10 @@
 import {
-  MAX_WORKSPACE_FILE_BYTES, WorkspaceFiles, WorkspaceToolError, sameMutationTarget, workspaceRelativePath,
-  type WorkspaceMutationTarget,
+  MAX_WORKSPACE_FILE_BYTES, WorkspaceFiles, WorkspaceToolError, sameMutationTarget,
+  sameWorkspaceFileVersion, workspaceRelativePath, type WorkspaceMutationTarget,
 } from './workspaceFiles.ts';
+import { projectChatWriteChange, type ChatWriteChange } from '../../../shared/protocol/toolActivity.ts';
+import { countChangedLines } from '../snapshots/changedLines.ts';
+import { WorkspaceReadVersions } from './workspaceReadVersions.ts';
 
 const MAX_FILES_PER_TURN = 10;
 const MAX_JUSTIFICATION_LENGTH = 320;
@@ -10,6 +13,7 @@ const BINARY_OR_INVALID_TEXT = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\uD800-\uDFF
 type WriteTool = 'write' | 'edit';
 type Execution = {
   readonly name: string;
+  readonly callId?: string;
   readonly arguments: unknown;
   readonly token: symbol;
   readonly signal: AbortSignal;
@@ -27,6 +31,20 @@ type MutationPlan = {
   readonly target: WorkspaceMutationTarget;
   readonly version?: string;
   readonly session: object;
+  readonly original?: string;
+  readonly expectedAfter: string;
+  intentGranted?: true;
+  observedVersion?: string;
+};
+type PostDecision = { readonly kind: 'accept' }
+  | { readonly kind: 'block'; readonly feedback: readonly { readonly type: 'text'; readonly text: string }[] };
+type ToolResult = { readonly isError: boolean };
+type WriteRecording = {
+  readonly journal: {
+    prepare(path: string, original: string | undefined, expectedAfter: string): Promise<unknown>;
+    record(path: string, after: string, target: WorkspaceMutationTarget): Promise<unknown>;
+  };
+  activity(callId: string, path: string, change: ChatWriteChange): Promise<void>;
 };
 
 /** 锁定版 Cordis 中原生写工具使用的执行及文件意图接口。 */
@@ -39,25 +57,45 @@ export type WorkspaceWriteContext = {
   readonly tools: { guard(guard: (execution: Execution) => string | undefined): () => void };
   on(event: 'tools/pre-execute',
     listener: (execution: Execution, next: () => Promise<ReadyDecision>) => Promise<ReadyDecision>): void;
+  on(event: 'tools/post-execute',
+    listener: (execution: Execution, result: ToolResult, next: () => Promise<PostDecision>) => Promise<PostDecision>): void;
   on(event: 'tools/result', listener: (execution: Execution) => undefined): void;
+  on(event: 'fs/observed',
+    listener: (target: FsTarget, observation: unknown, actor: unknown) => undefined): void;
   on(event: 'fs/write-intent', listener: (target: FsTarget, actor: unknown) => Promise<WriteIntent>): void;
   on(event: 'fs/edit-intent', listener: (target: FsTarget, actor: unknown) => Promise<Freshness>): void;
 };
 
 /** 每次 SDK 进程只处理一轮，限制写入目标并沿用原生写入和一次性审批。 */
-export function installWorkspaceWritePolicy(ctx: WorkspaceWriteContext, files: WorkspaceFiles): void {
+export function installWorkspaceWritePolicy(
+  ctx: WorkspaceWriteContext, files: WorkspaceFiles, versions = new WorkspaceReadVersions(), recording?: WriteRecording,
+): void {
   if (ctx.fs?.sandboxMode !== 'read-only' || typeof ctx.sandboxPolicy?.resolve !== 'function') {
     throw new WorkspaceToolError('Workspace writes require the read-only standing sandbox.');
   }
   const pending = new Map<symbol, MutationPlan>();
   const changedTargets = new Set<string>();
+  let asking: symbol | undefined;
+  let recordingFailed = false;
   ctx.on('tools/pre-execute', async (execution, next) => {
+    if (execution.name === 'ask_user_question') {
+      if (changedTargets.size || asking) {
+        return { kind: 'deny', reason: 'Ask for clarification before starting any workspace write in this turn.' };
+      }
+      asking = execution.token;
+      return next();
+    }
     if (!isWriteTool(execution.name)) return next();
+    if (asking || recordingFailed) {
+      return { kind: 'deny', reason: asking
+        ? 'Wait for the user to answer the clarification before writing.'
+        : 'The last change could not be verified for review. End this turn without further writes.' };
+    }
     try {
       const session = execution.agent?.session;
       if (!session) throw new WorkspaceToolError('Workspace writes require an active read-only session.');
       requireReadOnlySession(session);
-      const plan = await prepareMutation(files, ctx.fs, execution, execution.name, session);
+      const plan = await prepareMutation(files, ctx.fs, versions, execution, execution.name, session);
       if (exceedsFileBudget(changedTargets, plan.target.absolute)) return { kind: 'deny', reason: fileBudgetMessage() };
       pending.set(execution.token, plan);
     } catch (error) {
@@ -70,8 +108,37 @@ export function installWorkspaceWritePolicy(ctx: WorkspaceWriteContext, files: W
   // 若扩展的异步校验未登记调用，则原生工具不能进入审批或执行。
   ctx.tools.guard((execution) => isWriteTool(execution.name) && !pending.has(execution.token)
     ? 'Workspace write validation is unavailable.' : undefined);
+  // 该通知只在原生后端确认落盘后发出。即使随后停止，仍须记录已写入的版本。
+  ctx.on('fs/observed', (target, observation, actor) => {
+    const token = executionToken(actor);
+    const plan = token ? pending.get(token) : undefined;
+    if (plan?.intentGranted && target.targetKey === plan.target.absolute && observation
+      && typeof observation === 'object' && 'kind' in observation && observation.kind === 'present'
+      && 'version' in observation && typeof observation.version === 'string') {
+      plan.observedVersion = observation.version;
+    }
+    return undefined;
+  });
+  ctx.on('tools/post-execute', async (execution, result, next) => {
+    const plan = pending.get(execution.token);
+    if (!plan?.intentGranted || !plan.observedVersion && result.isError) return next();
+    try {
+      await recordMutation(plan, execution.callId);
+    } catch {
+      recordingFailed = true;
+      return {
+        kind: 'block',
+        feedback: [{
+          type: 'text',
+          text: 'The file operation completed, but its resulting version could not be verified for review. Do not retry automatically.',
+        }],
+      };
+    }
+    return next();
+  });
   ctx.on('tools/result', (execution) => {
     pending.delete(execution.token);
+    if (asking === execution.token) asking = undefined;
     return undefined;
   });
   ctx.on('fs/write-intent', async (target, actor) => {
@@ -97,24 +164,62 @@ export function installWorkspaceWritePolicy(ctx: WorkspaceWriteContext, files: W
       throw new WorkspaceToolError('A validated write call is required.');
     }
     const plan = pending.get(actor.token);
-    pending.delete(actor.token);
-    if (!plan || plan.tool !== tool || target.targetKey !== plan.target.absolute || target.displayPath !== plan.target.absolute) {
+    if (!plan || plan.intentGranted || plan.tool !== tool || target.targetKey !== plan.target.absolute
+      || target.displayPath !== plan.target.absolute) {
       throw new WorkspaceToolError('The approved workspace target changed.');
     }
     const current = await files.inspectMutation(plan.path).catch(() => undefined);
     actor.signal.throwIfAborted();
     requireReadOnlySession(plan.session);
+    await versions.flush();
+    actor.signal.throwIfAborted();
     if (!current || !sameMutationTarget(plan.target, current)) {
       throw new WorkspaceToolError('The workspace file or directory changed while approval was pending.');
     }
     if (exceedsFileBudget(changedTargets, current.absolute)) throw new WorkspaceToolError(fileBudgetMessage());
+    if (recording) {
+      try {
+        await recording.journal.prepare(plan.path, plan.original, plan.expectedAfter);
+      } catch {
+        throw new WorkspaceToolError('Cannot save the pre-write snapshot. The workspace file was not changed.');
+      }
+      const checked = await files.inspectMutation(plan.path).catch(() => undefined);
+      if (!checked || !sameMutationTarget(current, checked)) {
+        throw new WorkspaceToolError('The workspace file or directory changed after approval.');
+      }
+      actor.signal.throwIfAborted();
+      requireReadOnlySession(plan.session);
+    }
+    plan.intentGranted = true;
     changedTargets.add(current.absolute);
     return plan;
+  }
+
+  async function recordMutation(plan: MutationPlan, callId: string | undefined): Promise<void> {
+    if (!plan.observedVersion) throw new WorkspaceToolError('Write verification is unavailable.');
+    const signal = AbortSignal.timeout(8_000);
+    const { path, expectedAfter, original, target } = plan;
+    const read = await files.readVersioned(path, signal);
+    const version = await ctx.fs.stat({ targetKey: target.absolute, displayPath: target.absolute }, signal);
+    const after = await files.inspectMutation(path);
+    // 原生版本和实际内容均须吻合，避免把批准后的其他进程修改归到这一轮。
+    if (version?.version !== plan.observedVersion || read.text !== expectedAfter || !after.stats
+      || !sameWorkspaceFileVersion(read.stats, after.stats) || !sameParentDirectory(target, after)) {
+      throw new WorkspaceToolError('The workspace file changed before its written version could be verified.');
+    }
+    await recording?.journal.record(path, read.text, after);
+    versions.recordWrite(path, read);
+    if (callId && recording) {
+      const change = projectChatWriteChange(original === undefined ? 'create' : 'update', countChangedLines(original, read.text));
+      await recording.activity(callId, path, change).catch(() => {});
+    }
+    await versions.flush();
   }
 }
 
 async function prepareMutation(
-  files: WorkspaceFiles, fs: WorkspaceWriteContext['fs'], execution: Execution, tool: WriteTool, session: object,
+  files: WorkspaceFiles, fs: WorkspaceWriteContext['fs'], versions: WorkspaceReadVersions,
+  execution: Execution, tool: WriteTool, session: object,
 ): Promise<MutationPlan> {
   const { arguments: args, signal } = execution;
   signal.throwIfAborted();
@@ -132,9 +237,11 @@ async function prepareMutation(
     throw new WorkspaceToolError('Set sandbox_permissions to "workspace-write" and provide a brief single-line justification.');
   }
   const target = await files.inspectMutation(path);
-  const original = target.stats ? await files.readForMutation(path, signal) : undefined;
-  if (tool === 'write') validateWrite(original, content);
-  else validateEdit(original, old_string, new_string, replace_all);
+  const read = target.stats ? await files.readVersioned(path, signal) : undefined;
+  versions.assertFresh(path, read);
+  const original = read?.text;
+  const expectedAfter = tool === 'write' ? validateWrite(original, content)
+    : validateEdit(original, old_string, new_string, replace_all);
 
   const current = await fs.stat({ targetKey: target.absolute, displayPath: target.absolute }, signal);
   const checked = await files.inspectMutation(path);
@@ -143,7 +250,15 @@ async function prepareMutation(
     || (current && !current.version)) {
     throw new WorkspaceToolError('The workspace file or directory changed while it was checked.');
   }
-  return { tool, path, target, version: current?.version, session };
+  return { tool, path, target, version: current?.version, session, original, expectedAfter };
+}
+
+function executionToken(actor: unknown): symbol | undefined {
+  if (actor && typeof actor === 'object' && 'token' in actor && typeof actor.token === 'symbol') return actor.token;
+}
+
+function sameParentDirectory(first: WorkspaceMutationTarget, second: WorkspaceMutationTarget): boolean {
+  return sameMutationTarget({ ...first, stats: undefined }, { ...second, stats: undefined });
 }
 
 function isWriteTool(name: string): name is WriteTool {
@@ -158,16 +273,17 @@ function fileBudgetMessage(): string {
   return `A turn can change at most ${MAX_FILES_PER_TURN} distinct workspace files.`;
 }
 
-function validateWrite(original: string | undefined, value: unknown): void {
+function validateWrite(original: string | undefined, value: unknown): string {
   const content = checkedText(value);
   const oldStyle = original === undefined ? undefined : lineEndingStyle(original);
   const newStyle = lineEndingStyle(content);
   if (oldStyle && newStyle && oldStyle !== newStyle) {
     throw new WorkspaceToolError('Preserve the existing file line endings in write content.');
   }
+  return content;
 }
 
-function validateEdit(original: string | undefined, oldValue: unknown, newValue: unknown, replaceAll: unknown): void {
+function validateEdit(original: string | undefined, oldValue: unknown, newValue: unknown, replaceAll: unknown): string {
   if (original === undefined) throw new WorkspaceToolError('Edit requires an existing file.');
   if (replaceAll !== undefined && typeof replaceAll !== 'boolean') {
     throw new WorkspaceToolError('replace_all must be a boolean.');
@@ -195,6 +311,8 @@ function validateEdit(original: string | undefined, oldValue: unknown, newValue:
   if (writeBytes(source) + matches * (writeBytes(after) - writeBytes(before)) > MAX_WORKSPACE_FILE_BYTES) {
     throw new WorkspaceToolError('The edited file would exceed the 1 MiB text limit.');
   }
+  const replaced = source.split(before).join(after);
+  return style === 'CRLF' ? replaced.replaceAll('\n', '\r\n') : replaced;
 }
 
 function checkedText(value: unknown): string {

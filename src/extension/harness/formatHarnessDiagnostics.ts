@@ -74,6 +74,7 @@ async function appendHarnessLaunchReport(
     `CLI cwd：${launch.processCwd ?? launch.cwd}`,
     ...(launch.toolScope?.mode === 'isolated' ? [`运行范围：${launch.toolScope.reason}`] : []),
     `工作区写入：${launch.workspaceWrite ? '逐次审批' : '关闭'}`,
-    `Profile 补丁：${JSON.stringify(buildHarnessProfilePatch(launch.workspacePlugin, launch.workspaceWrite), null, 2)}`,
+    `命令执行：${launch.workspaceCommand ? '逐次审批' : '关闭'}`,
+    `Profile 补丁：${JSON.stringify(buildHarnessProfilePatch(launch.workspacePlugin, launch.workspaceWrite, launch.workspaceCommand), null, 2)}`,
   );
 }

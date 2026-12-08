@@ -1,5 +1,8 @@
 import { matchesGlob } from 'node:path';
-import { WorkspaceFiles, WorkspaceToolError, workspaceRelativePath } from './workspaceFiles.ts';
+import {
+  WorkspaceFiles, WorkspaceToolError, workspaceRelativePath, type SearchEntryFilter, type WorkspaceText,
+} from './workspaceFiles.ts';
+import type { WorkspaceReadVersions } from './workspaceReadVersions.ts';
 
 export const MAX_READ_LINES = 200;
 const MAX_TOOL_OUTPUT_BYTES = 16 * 1024;
@@ -14,18 +17,21 @@ export type WorkspaceToolResult = { readonly text: string; readonly files: reado
 /** 返回 1 基行号，并同时限制行数和返回字节数。 */
 export async function read(
   files: WorkspaceFiles, args: WorkspaceToolArgs, signal: AbortSignal,
+  versions?: WorkspaceReadVersions,
 ): Promise<WorkspaceToolResult> {
   const path = readPath(args.filePath);
   const offset = positiveInteger(args.offset, 1, 'offset');
   const limit = positiveInteger(args.limit, MAX_READ_LINES, 'limit');
   if (limit > MAX_READ_LINES) throw new WorkspaceToolError(`limit must be at most ${MAX_READ_LINES}.`);
-  const text = await files.read(path, signal);
-  const lines = logicalLines(text);
+  const file = await files.readVersioned(path, signal);
+  const lines = logicalLines(withoutBom(file));
   const output = new ToolOutput(path);
   for (let index = offset - 1; index < Math.min(lines.length, offset - 1 + limit); index++) {
     if (!output.add(`${index + 1}: ${lines[index]}`)) break;
   }
   if (offset - 1 + limit < lines.length) output.truncated = true;
+  signal.throwIfAborted();
+  versions?.remember(path, file);
   return { text: output.render(), files: [path] };
 }
 
@@ -37,8 +43,7 @@ export async function glob(
   const path = readSearchPath(args.path);
   const output = new ToolOutput();
   const matches: string[] = [];
-  for await (const file of files.walk(path, output, signal)) {
-    if (!matchesGlob(relativeToSearch(path, file), pattern)) continue;
+  for await (const file of files.walk(path, output, signal, globFilter(path, pattern))) {
     if (matches.length >= MAX_RESULTS) {
       output.truncated = true;
       break;
@@ -46,41 +51,49 @@ export async function glob(
     if (!output.add(file)) break;
     matches.push(file);
   }
+  signal.throwIfAborted();
   return { text: output.render(), files: matches };
 }
 
 /** 按字面搜索 UTF-8 文本，匹配预览提供相对路径与行号。 */
 export async function grep(
   files: WorkspaceFiles, args: WorkspaceToolArgs, signal: AbortSignal,
+  versions?: WorkspaceReadVersions,
 ): Promise<WorkspaceToolResult> {
   const pattern = readPattern(args.pattern);
   const path = readSearchPath(args.path);
   const include = args.include === undefined ? undefined : readGlob(args.include);
   const output = new ToolOutput();
-  const matchedFiles = new Set<string>();
+  const matchedFiles = new Map<string, WorkspaceText>();
   const budget = { remainingBytes: MAX_GREP_SCAN_BYTES, truncated: false };
   let matchedLines = 0;
-  search: for await (const file of files.walk(path, output, signal)) {
-    if (include && !matchesGlob(relativeToSearch(path, file), include)) continue;
-    const text = await files.read(file, signal, budget).catch(() => undefined);
+  const filter = include === undefined ? undefined : globFilter(path, include);
+  search: for await (const file of files.walk(path, output, signal, filter)) {
+    const read = await files.readVersioned(file, signal, budget).catch(() => undefined);
     signal.throwIfAborted();
     if (budget.truncated) {
       output.truncated = true;
       break;
     }
-    if (text === undefined) continue;
-    for (const [index, line] of logicalLines(text).entries()) {
+    if (!read) continue;
+    for (const [index, line] of logicalLines(withoutBom(read)).entries()) {
       if (!line.includes(pattern)) continue;
       if (matchedLines >= MAX_RESULTS) {
         output.truncated = true;
         break search;
       }
       if (!output.add(`${file}:${index + 1}: ${clipText(line, MAX_GREP_LINE_BYTES)}`)) break search;
-      matchedFiles.add(file);
+      matchedFiles.set(file, read);
       matchedLines++;
     }
   }
-  return { text: output.render(), files: [...matchedFiles] };
+  signal.throwIfAborted();
+  versions?.rememberAll(matchedFiles);
+  return { text: output.render(), files: [...matchedFiles.keys()] };
+}
+
+function withoutBom({ text }: WorkspaceText): string {
+  return text.startsWith('\uFEFF') ? text.slice(1) : text;
 }
 
 function readPath(value: unknown): string {
@@ -110,8 +123,20 @@ function readGlob(value: unknown): string {
   return pattern.includes('/') ? pattern : `**/${pattern}`;
 }
 
-function relativeToSearch(directory: string, file: string): string {
-  return directory === '.' ? file : file.slice(directory.length + 1);
+/** 在首个递归段之前按目录匹配，文件始终使用完整 glob 模式。 */
+function globFilter(directory: string, pattern: string): SearchEntryFilter {
+  const segments = pattern.split('/');
+  const recursive = segments.indexOf('**');
+  const prefix = recursive === -1 ? segments.slice(0, -1) : segments.slice(0, recursive);
+  const directories = prefix.map((_, index) => prefix.slice(0, index + 1).join('/'));
+  const offset = directory === '.' ? 0 : directory.length + 1;
+  return (candidate, isDirectory) => {
+    const relative = candidate.slice(offset);
+    if (!isDirectory) return matchesGlob(relative, pattern);
+    const expected = directories[relative.split('/').length - 1];
+    // 超过固定前缀时，祖先已通过筛选，只有 ** 模式需要继续深入。
+    return expected ? matchesGlob(relative, expected) : recursive !== -1;
+  };
 }
 
 function positiveInteger(value: unknown, defaultValue: number, name: string): number {

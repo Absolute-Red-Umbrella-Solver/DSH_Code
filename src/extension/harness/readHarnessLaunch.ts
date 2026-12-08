@@ -9,6 +9,7 @@ import { isLocalWorkspacePath } from './workspace/workspaceFiles.ts';
 type LaunchWorkspace = {
   readonly trusted: boolean;
   readonly writeEnabled?: boolean;
+  readonly commandEnabled?: boolean;
   readonly folders: readonly { readonly path?: string; readonly name: string }[];
 };
 
@@ -31,6 +32,8 @@ export type HarnessLaunch = {
   readonly isolatedCwd?: string;
   readonly workspacePlugin?: string;
   readonly workspaceWrite?: true;
+  readonly workspaceCommand?: true;
+  readonly snapshotRoot?: string;
   readonly toolScope?: WorkspaceToolScope;
 };
 
@@ -53,6 +56,7 @@ export function initialWorkspaceToolScope(workspace?: LaunchWorkspace): Workspac
     mode: 'workspace', folderName,
     ...(workspace.folders.length > 1 && { multiRoot: true }),
     ...(workspace.writeEnabled === true && { writeEnabled: true }),
+    ...(workspace.commandEnabled === true && { commandEnabled: true }),
   };
 }
 
@@ -100,7 +104,9 @@ export async function readHarnessLaunch(options: LaunchOptions): Promise<Harness
     if (cwd && isLocalWorkspacePath(cwd) && (await stat(cwd)).isDirectory()) {
       return {
         ...base, cwd, processCwd: isolatedCwd, isolatedCwd, workspacePlugin,
-        ...(scope.writeEnabled && { workspaceWrite: true }), toolScope: scope,
+        ...(scope.writeEnabled && { workspaceWrite: true, snapshotRoot: workspaceSnapshotRoot(storagePath) }),
+        ...(scope.commandEnabled && { workspaceCommand: true }),
+        toolScope: scope,
       };
     }
   } catch {
@@ -116,8 +122,15 @@ export function isolateHarnessLaunch(launch: HarnessLaunch, reason: string): Har
     cwd: launch.isolatedCwd ?? launch.cwd,
     workspacePlugin: undefined,
     workspaceWrite: undefined,
+    workspaceCommand: undefined,
+    snapshotRoot: undefined,
     toolScope: { mode: 'isolated', reason },
   };
+}
+
+/** 快照与 SDK 数据并列，按 VS Code 工作区存放。 */
+export function workspaceSnapshotRoot(storagePath: string): string {
+  return join(storagePath, 'turn-snapshots');
 }
 
 function configured(setting: unknown, environment: string | undefined): string | undefined {

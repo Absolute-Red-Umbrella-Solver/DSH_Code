@@ -97,7 +97,7 @@ function toolResults(body) {
   return Array.isArray(content) ? content.filter((block) => block.type === 'tool_result') : [];
 }
 
-function checkToolDefinitions(body, expected = ['glob', 'grep', 'read']) {
+function checkToolDefinitions(body, expected = ['ask_user_question', 'glob', 'grep', 'read']) {
   assert.deepEqual((body.tools ?? []).map(({ name }) => name).sort(), expected);
   assert.ok(!Object.hasOwn(body, 'dsh_session_log'));
   assert.ok(!Object.hasOwn(body, 'dsh_plugin_packages'));

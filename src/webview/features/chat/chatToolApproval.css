@@ -1,5 +1,12 @@
+.chat-tool-approval__notice {
+  margin: 0;
+  color: var(--dsh-muted);
+  font-size: 12px;
+}
+
 .chat-tool-approval__details {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 3px;
   max-height: min(110px, 25vh);
   margin-block: 5px 7px;
@@ -24,6 +31,18 @@
 
 .chat-tool-approval__details code {
   font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.chat-tool-approval__command {
+  margin: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--dsh-border);
+  border-radius: 4px;
+  background: var(--dsh-bg);
+  font-size: inherit;
+  font-variant-ligatures: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .chat-tool-approval__footer {

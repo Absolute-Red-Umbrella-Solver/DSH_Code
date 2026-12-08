@@ -12,7 +12,9 @@ import { HarnessConversationRunner } from '../src/extension/harness/HarnessConve
 import { readHarnessWorkerEnvironment, storeHarnessApiKey } from '../src/extension/harness/harnessCredentials.ts';
 import { readHarnessLaunch } from '../src/extension/harness/readHarnessLaunch.ts';
 import { MAX_CHAT_IMAGE_BYTES } from '../src/shared/protocol/chatImages.ts';
+import { checkHarnessQuestions } from './smokeHarnessQuestions.mjs';
 import { checkWorkspaceTools } from './smokeHarnessWorkspace.mjs';
+import { checkWorkspaceCommands } from './smokeHarnessWorkspaceCommand.mjs';
 import { checkWorkspaceWrites } from './smokeHarnessWorkspaceWrite.mjs';
 
 const MOCK_KEY = 'dsh-code-loopback-fixture';
@@ -375,7 +377,8 @@ try {
   assert.ok(messageHasText(fixture.requests[1], 'user', FIRST_PROMPT));
   assert.ok(messageHasText(fixture.requests[1], 'assistant', MOCK_REPLY));
   assert.ok(matchMessageText(fixture.requests[1], 'user',
-    (text) => text.startsWith(NEXT_PROMPT) && text.endsWith(JSON.stringify([reference]))));
+    (text) => text.startsWith(NEXT_PROMPT) && text.includes('请先使用已提供的引用内容')
+      && text.endsWith(JSON.stringify([reference]))));
 
   conversation.removeFile('smoke-file');
   conversation.setModel(PRO);
@@ -446,8 +449,10 @@ try {
       + `上下文上限 ${first.limitTokens}。已验证四档推理、停止、恢复会话及缺失回退。`,
   );
   await checkImagePrompts();
+  await checkWorkspaceCommands({ extensionPath, storagePath, cliEntry: launch.cliEntry, fixture, key: MOCK_REPLACEMENT_KEY });
   await checkWorkspaceTools({ extensionPath, storagePath, cliEntry: launch.cliEntry, fixture, key: MOCK_REPLACEMENT_KEY });
   await checkWorkspaceWrites({ extensionPath, storagePath, cliEntry: launch.cliEntry, fixture, key: MOCK_REPLACEMENT_KEY });
+  await checkHarnessQuestions({ extensionPath, storagePath, cliEntry: launch.cliEntry, fixture, key: MOCK_REPLACEMENT_KEY });
 } finally {
   try {
     await Promise.all([runner.dispose(), fixture.close()]);

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { ChatSessionStore, type StoredChatSession } from '../src/extension/chat/sessionStore.ts';
+import type { ChatActivity } from '../src/shared/protocol/toolActivity.ts';
 
 const binding = { sessionId: 'persisted-session', credentialIdentity: 'a'.repeat(64) };
 const session = {
@@ -116,6 +117,76 @@ test('活动记录只保留已结束的展示字段，重载不出现进行中�
   await store.flush();
   assert.doesNotMatch(await readFile(path, 'utf8'), /fixture-private|search-1/u);
   assert.deepEqual((await store.load())?.messages[0]?.activities, [done]);
+});
+
+test('工作区写卡片重载时保留成功、失败和取消，旧版超限行数压缩为大量修改', async (t) => {
+  const { directory, path, store } = await fixture(t);
+  const created = {
+    id: 'write-1', tool: 'write', summary: '写入文件', status: 'succeeded', files: ['new.ts'],
+    change: { operation: 'create', added: 2, removed: 0 },
+  } satisfies ChatActivity;
+  const denied = {
+    id: 'edit-1', tool: 'edit', summary: '编辑文件', status: 'failed', files: ['src/main.ts'],
+    reason: '本次写入未获批准。',
+  } satisfies ChatActivity;
+  const stopped = {
+    id: 'write-2', tool: 'write', summary: '写入文件', status: 'cancelled', files: ['later.ts'],
+    reason: '本轮已停止。',
+  } satisfies ChatActivity;
+  const activities = [{ ...created, arguments: 'fixture-private-input', diffs: 'fixture-private-diff' }, denied, stopped];
+  store.save({ ...session, messages: [{ role: 'user', content: '修改入口', activities }] });
+  await store.flush();
+  const raw = await readFile(path, 'utf8');
+  assert.doesNotMatch(raw, /fixture-private|arguments|diffs/u);
+  const restarted = new ChatSessionStore(directory, 'harness');
+  assert.deepEqual((await restarted.load())?.messages[0]?.activities, [created, denied, stopped]);
+
+  const legacy = JSON.parse(raw);
+  legacy.messages[0].activities[0].change.added = 100_000;
+  await writeFile(path, JSON.stringify(legacy));
+  assert.deepEqual((await restarted.load())?.messages[0]?.activities, [
+    { ...created, change: { operation: 'create', approximate: true } }, denied, stopped,
+  ]);
+});
+
+test('变更审阅跨重载保存路径和统计，快照原文及哈希只留在私有快照', async (t) => {
+  const { directory, path, store } = await fixture(t);
+  const file = { path: 'src/main.ts', operation: 'update', added: 2, removed: 1 } as const;
+  const review = { id: 'ab000000-0000-4000-8000-000000000000', files: [file], reverted: true };
+  const turnChanges = {
+    ...review,
+    files: [{ ...file, beforeHash: 'fixture-private-hash', original: 'fixture-private-source' }],
+  };
+  store.save({
+    ...session, messages: [{ role: 'user', content: '修改入口', turnChanges }],
+  });
+  await store.flush();
+  assert.doesNotMatch(await readFile(path, 'utf8'), /fixture-private/u);
+  const restored = await new ChatSessionStore(directory, 'harness').load();
+  assert.deepEqual(restored?.messages[0]?.turnChanges, review);
+});
+
+test('会话只保存私有文件版本摘要，旧版或坏摘要不妨碍恢复消息', async (t) => {
+  const { directory, path, store } = await fixture(t);
+  const workspaceVersions = {
+    workspaceKey: 'b'.repeat(64),
+    entries: [['c'.repeat(64), 'd'.repeat(64)]] as const,
+  };
+  const versionsWithExtra = { ...workspaceVersions, path: 'fixture-private-path' };
+  store.save({ ...session, runtimeSession: { ...binding, workspaceVersions: versionsWithExtra } });
+  await store.flush();
+  const raw = await readFile(path, 'utf8');
+  assert.doesNotMatch(raw, /fixture-private/u);
+  const reopened = new ChatSessionStore(directory, 'harness');
+  assert.deepEqual((await reopened.load())?.runtimeSession, { ...binding, workspaceVersions });
+
+  await writeFile(path, JSON.stringify({
+    ...JSON.parse(raw),
+    runtimeSession: { ...binding, workspaceVersions: { ...workspaceVersions, entries: [['src/example.ts', 'invalid']] } },
+  }));
+  const restored = await reopened.load();
+  assert.deepEqual(JSON.parse(JSON.stringify(restored?.messages)), session.messages);
+  assert.deepEqual(restored?.runtimeSession, binding);
 });
 
 test('拒绝损坏或越界的本地记录', async (t) => {

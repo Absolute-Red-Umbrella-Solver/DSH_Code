@@ -126,8 +126,18 @@ body {
   font-size: 11px;
 }
 
-.chat__tool-scope svg {
+.chat__tool-scope > svg {
   margin-top: 2px;
+}
+
+.chat__tool-scope--workspace {
+  grid-template-columns: 13px minmax(0, 1fr) 24px;
+  align-items: center;
+  padding-block: 2px;
+}
+
+.chat__tool-scope--workspace > svg {
+  margin: 0;
 }
 
 .chat__tool-scope--workspace span {
@@ -156,6 +166,11 @@ body {
 .chat-icon-button:enabled:hover {
   background: var(--dsh-hover);
   color: var(--dsh-fg);
+}
+
+.chat__tool-settings {
+  width: 24px;
+  height: 24px;
 }
 
 .chat__history {

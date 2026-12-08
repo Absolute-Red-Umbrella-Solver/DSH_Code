@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { link, mkdtemp, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
+import fs, { link, mkdir, mkdtemp, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { MAX_WORKSPACE_FILE_BYTES, WorkspaceFiles } from '../src/extension/harness/workspace/workspaceFiles.ts';
 import { glob, grep, MAX_READ_LINES, read } from '../src/extension/harness/workspace/workspaceToolOperations.ts';
@@ -10,11 +11,22 @@ import { glob, grep, MAX_READ_LINES, read } from '../src/extension/harness/works
 async function fixture(t: TestContext, records: Record<string, string | Buffer>) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-tool-files-')));
   const paths = Object.keys(records).map((path) => join(root, path));
+  const directories = new Set<string>();
+  for (const path of paths) {
+    for (let parent = dirname(path); parent !== root; parent = dirname(parent)) directories.add(parent);
+  }
   t.after(async () => {
     await Promise.all(paths.map(unlink));
+    for (const directory of [...directories].sort((first, second) => second.length - first.length)) {
+      await rmdir(directory);
+    }
     await rmdir(root);
   });
-  await Promise.all(Object.entries(records).map(([path, value]) => writeFile(join(root, path), value)));
+  await Promise.all(Object.entries(records).map(async ([path, value]) => {
+    const absolute = join(root, path);
+    await mkdir(dirname(absolute), { recursive: true });
+    await writeFile(absolute, value);
+  }));
   return { root, files: await WorkspaceFiles.open(root), signal: new AbortController().signal };
 }
 
@@ -53,6 +65,38 @@ test('搜索只返回允许的文件，并按字面包含匹配和限制预览�
   assert.equal(result.text.split('\n').length, 41);
   assert.match(result.text, /^sample\.ts:2: fixture\.marker/m);
   assert.match(result.text, /Limited results/);
+});
+
+test('带目录的 glob 跳过无关子树，只复核命中的文件', async (t) => {
+  const target = 'module/src/domain/Target.java';
+  const nested = 'module/src/domain/nested/Target.java';
+  const other = 'module/src/domain/Other.java';
+  const { root, files, signal } = await fixture(t, {
+    [target]: 'marker',
+    [nested]: 'marker',
+    [other]: 'marker',
+    'module/build/domain/Target.java': 'excluded',
+    'unrelated/module/src/domain/Target.java': 'excluded',
+  });
+  const lstat = t.mock.method(fs, 'lstat');
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual((await glob(files, { pattern: target }, signal)).files, [target]);
+    const inspected = lstat.mock.calls.map(({ arguments: [path] }) => path);
+    assert.ok(inspected.includes(join(root, target)));
+    for (const skipped of ['unrelated', 'module/build', 'module/src/domain/nested', other]) {
+      assert.ok(!inspected.includes(join(root, skipped)), `没有必要访问 ${skipped}`);
+    }
+
+    const pattern = 's[rx]c/**/Target.java';
+    const expected = [target, nested].sort();
+    assert.deepEqual([...((await glob(files, { path: 'module', pattern }, signal)).files)].sort(), expected);
+    assert.deepEqual([...((await grep(files, { path: 'module', pattern: 'marker', include: pattern }, signal)).files)].sort(), expected);
+    assert.equal((await glob(files, { pattern: 'module/src/domain/Missing.java' }, signal)).text, 'No results.');
+  } finally {
+    lstat.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test('拒绝工作区外普通文件的硬链接，搜索也跳过别名', async (t) => {

@@ -5,11 +5,15 @@ import {
 import { access } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import { REASONING_EFFORTS, supportsChatImages } from '../../shared/protocol/chat.ts';
+import { isTurnReviewId } from '../../shared/protocol/turnChanges.ts';
 import { readChatImageInputs } from '../chat/readChatImageInputs.ts';
 import { HarnessApprovalGate } from './harnessApprovalGate.ts';
 import { prepareHarnessEnvironment } from './harnessEnvironment.ts';
+import { HarnessQuestionGate } from './harnessQuestionGate.ts';
 import { observeHarnessActivities } from './harnessToolActivities.ts';
 import { readHarnessTurn } from './harnessTurnEvents.ts';
+import { readWorkspaceVersionEntries, type WorkspaceVersionEntries } from './workspace/workspaceReadVersions.ts';
+import { readWorkspaceVersionFile } from './workspace/workspaceVersionFile.ts';
 import type { HarnessWorkerMessage, HarnessWorkerReply, HarnessWorkerRequest } from './workerProtocol.ts';
 
 const INITIALIZE_TIMEOUT_MS = 45_000;
@@ -24,16 +28,20 @@ class SessionDirectoryMismatch extends Error {}
  * @param signal 扩展宿主请求停止或关闭 IPC 时中止当前运行。
  */
 async function runTurn(
-  request: HarnessWorkerRequest, signal: AbortSignal, approvals?: HarnessApprovalGate,
+  request: HarnessWorkerRequest, signal: AbortSignal, approvals?: HarnessApprovalGate, questions?: HarnessQuestionGate,
 ): Promise<HarnessWorkerReply> {
   let stage: TurnStage = 'prepare';
   let acceptedSession: string | undefined;
   let runtime: DeepSeekHarness | undefined;
   let environment: Awaited<ReturnType<typeof prepareHarnessEnvironment>> | undefined;
+  let activities: ReturnType<typeof observeHarnessActivities> | undefined;
   let interrupted: HarnessWorkerReply | undefined;
+  let workspaceVersions: WorkspaceVersionEntries | undefined;
+  let completed = false;
   let reply: HarnessWorkerReply;
   const stop = () => {
     approvals?.close();
+    questions?.close();
     void runtime?.close().catch(() => {});
   };
   signal.addEventListener('abort', stop, { once: true });
@@ -42,6 +50,8 @@ async function runTurn(
     signal.throwIfAborted();
     environment = await prepareHarnessEnvironment(request.dshHome, request.workspacePlugin ? {
       plugin: request.workspacePlugin, root: request.cwd, writeEnabled: request.workspaceWrite,
+      commandEnabled: request.workspaceCommand,
+      snapshot: request.snapshot, versions: request.workspaceVersions, resumed: request.sessionId !== undefined,
     } : undefined);
     signal.throwIfAborted();
 
@@ -61,14 +71,20 @@ async function runTurn(
       initializeTimeoutMs: request.workspacePlugin ? WORKSPACE_INITIALIZE_TIMEOUT_MS : INITIALIZE_TIMEOUT_MS,
       requestTimeoutMs: REQUEST_TIMEOUT_MS,
       approvalRequests: approvals !== undefined,
-      onUserQuestion: async () => ({ cancelled: true }),
+      onUserQuestion: questions ? async (question, { signal: questionSignal }) => {
+        if (approvals?.busy) return { cancelled: true };
+        return questions.ask(question, questionSignal);
+      } : undefined,
     });
 
     const client = runtime.client;
     // SDK 要求先启动传输、登记审批处理器，再执行 initialize 握手。
     client.start();
     client.onRequest(async (method, params) => {
-      if (method === 'approval/request') return approvals?.request(params) ?? { outcome: 'rejected' };
+      if (method === 'approval/request') {
+        if (questions?.busy) return { outcome: 'rejected' };
+        return approvals?.request(params) ?? { outcome: 'rejected' };
+      }
       throw new Error('Unsupported Harness request');
     });
     await runtime.start();
@@ -86,10 +102,11 @@ async function runTurn(
     }
 
     approvals?.bind(session.id);
+    questions?.bind(session.id);
     const subscription = client.subscribeSessionTree(session.id);
-    const activities = request.workspacePlugin ? observeHarnessActivities(client, session.id,
-      (activity) => { if (!signal.aborted) send({ type: 'activity', activity }); },
-      approvals && ((event) => approvals.observe(event))) : undefined;
+    activities = request.workspacePlugin ? observeHarnessActivities(client, session.id,
+      (activity) => { if (!signal.aborted || activity.change) send({ type: 'activity', activity }); },
+      approvals && ((event) => approvals.observe(event)), environment.workspaceReady) : undefined;
     try {
       stage = 'prompt';
       signal.throwIfAborted();
@@ -102,6 +119,7 @@ async function runTurn(
       await client.request('session/wait', { sessionId: session.id });
       signal.throwIfAborted();
       reply = readHarnessTurn(subscription, session.id);
+      completed = reply.ok;
     } catch (error) {
       if (acceptedSession) {
         // 中断时只结算已收到的用量，保留原有的失败或取消结果。
@@ -138,8 +156,12 @@ async function runTurn(
   } finally {
     signal.removeEventListener('abort', stop);
     approvals?.close();
+    questions?.close();
     try {
       await runtime?.close();
+      if (completed && !signal.aborted && environment?.workspaceReady) {
+        workspaceVersions = await readWorkspaceVersionFile(environment.workspaceReady).catch(() => undefined);
+      }
     } catch (error) {
       writeWorkerDiagnostic('shutdown', error);
       // SDK 回收失败时保留已排队状态，防止用户无意重复提交。
@@ -151,10 +173,11 @@ async function runTurn(
         sessionId: acceptedSession,
       };
     } finally {
+      activities?.publishCompletedWrites();
       await environment?.dispose();
     }
   }
-  return reply;
+  return workspaceVersions?.length ? { ...reply, workspaceVersions } : reply;
 }
 
 function promptContent({ prompt, images }: HarnessWorkerRequest): SdkPromptContentBlock[] {
@@ -200,11 +223,16 @@ function readRequest(value: unknown): HarnessWorkerRequest | undefined {
   const received = value as Record<string, unknown>;
   const reasoningEffort = REASONING_EFFORTS.find((effort) => effort === received.reasoningEffort);
   const images = received.images === undefined ? undefined : readChatImageInputs(received.images);
+  const snapshot = readSnapshotLocation(received.snapshot);
+  const workspaceVersions = readWorkspaceVersionEntries(received.workspaceVersions);
   if (typeof received.cwd !== 'string' || !isAbsolute(received.cwd)
     || (received.processCwd !== undefined && (typeof received.processCwd !== 'string' || !isAbsolute(received.processCwd)))
     || (received.workspacePlugin !== undefined
       && (typeof received.workspacePlugin !== 'string' || !isAbsolute(received.workspacePlugin) || !received.processCwd))
-    || (received.workspaceWrite !== undefined && (received.workspaceWrite !== true || !received.workspacePlugin))
+    || (received.workspaceWrite !== undefined && (received.workspaceWrite !== true || !received.workspacePlugin || !snapshot))
+    || (received.workspaceCommand !== undefined && (received.workspaceCommand !== true || !received.workspacePlugin))
+    || (received.snapshot !== undefined && received.workspaceWrite !== true)
+    || (received.workspaceVersions !== undefined && (!workspaceVersions || !received.workspacePlugin || !received.sessionId))
     || typeof received.cliEntry !== 'string' || !isAbsolute(received.cliEntry)
     || typeof received.dshHome !== 'string' || !isAbsolute(received.dshHome)
     || typeof received.modelId !== 'string' || !received.modelId
@@ -220,6 +248,9 @@ function readRequest(value: unknown): HarnessWorkerRequest | undefined {
     processCwd: received.processCwd,
     workspacePlugin: received.workspacePlugin,
     workspaceWrite: received.workspaceWrite,
+    workspaceCommand: received.workspaceCommand,
+    snapshot,
+    workspaceVersions,
     cliEntry: received.cliEntry,
     dshHome: received.dshHome,
     modelId: received.modelId,
@@ -228,6 +259,13 @@ function readRequest(value: unknown): HarnessWorkerRequest | undefined {
     sessionId: received.sessionId,
     reasoningEffort,
   };
+}
+
+function readSnapshotLocation(value: unknown): HarnessWorkerRequest['snapshot'] {
+  if (value && typeof value === 'object' && 'root' in value && typeof value.root === 'string'
+    && isAbsolute(value.root) && 'id' in value && isTurnReviewId(value.id)) {
+    return { root: value.root, id: value.id };
+  }
 }
 
 /** 在同一 IPC 通道顺序派发回执与结果，发送最终结果后结束 IPC。 */
@@ -245,6 +283,7 @@ function send(message: HarnessWorkerMessage): void {
 const lifetime = new AbortController();
 let requestReceived = false;
 let approvals: HarnessApprovalGate | undefined;
+let questions: HarnessQuestionGate | undefined;
 process.once('disconnect', () => lifetime.abort());
 process.on('message', (value: unknown) => {
   if (value && typeof value === 'object' && 'type' in value) {
@@ -254,6 +293,10 @@ process.on('message', (value: unknown) => {
     }
     if (value.type === 'approvalDecision') {
       if ('id' in value && 'outcome' in value) approvals?.decide(value.id, value.outcome);
+      return;
+    }
+    if (value.type === 'questionDecision') {
+      if ('id' in value && 'response' in value) questions?.decide(value.id, value.response);
       return;
     }
   }
@@ -273,6 +316,11 @@ process.on('message', (value: unknown) => {
     send({ ok: false, error: '请先在启动 VS Code 的环境中设置 DEEPSEEK_API_KEY。' });
     return;
   }
-  if (request.workspaceWrite) approvals = new HarnessApprovalGate(send, lifetime.signal);
-  void runTurn(request, lifetime.signal, approvals).then(send);
+  if (request.workspaceWrite || request.workspaceCommand) {
+    approvals = new HarnessApprovalGate(send, lifetime.signal, process.env, {
+      write: request.workspaceWrite === true, command: request.workspaceCommand === true,
+    });
+  }
+  if (request.workspacePlugin) questions = new HarnessQuestionGate(lifetime.signal, send, () => lifetime.abort());
+  void runTurn(request, lifetime.signal, approvals, questions).then(send);
 });

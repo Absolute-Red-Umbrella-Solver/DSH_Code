@@ -19,10 +19,14 @@ test('工作区补丁保留沙箱及工具禁用，只增加扩展工具和本�
   });
   const isolated = buildHarnessProfilePatch();
   const workspace = JSON.parse(await readFile(runtime.patch, 'utf8'));
-  assert.deepEqual(workspace, [
-    ...isolated,
-    { insert: [{ id: 'dsh-code-workspace-tools', name: pathToFileURL(plugin).href, inject: ['tools'] }] },
+  assert.deepEqual(workspace, buildHarnessProfilePatch(plugin));
+  assert.deepEqual(workspace.find((entry: object) => 'insert' in entry)?.insert, [
+    { id: 'user-questions', name: '@deepseek-ai/dsh-user-questions' },
+    { id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user', config: { mode: 'legacy' } },
+    { id: 'dsh-code-workspace-tools', name: pathToFileURL(plugin).href, inject: ['tools'] },
   ]);
+  assert.doesNotMatch(JSON.stringify(isolated), /dsh-user-questions|dsh-tool-ask-user/u);
+  assert.match(JSON.stringify(workspace), /before making changes when a key requirement is missing/u);
   for (const id of ['tool-fs', 'terminal-pwsh', 'terminal-bash', 'tool-working-directory', 'mcp-resources']) {
     assert.ok(isolated.some((entry) => 'id' in entry && entry.id === id && 'disabled' in entry && entry.disabled));
   }
@@ -48,4 +52,22 @@ test('写档位仍保持 standing read-only，启用原生写入和替换且保�
   assert.match(JSON.stringify(insertion), /"name":"@deepseek-ai\/dsh-user-approval","config":\{"policy":"ask"\}/u);
   assert.match(JSON.stringify(insertion), /"name":"@deepseek-ai\/dsh-fs-sandbox"/u);
   assert.deepEqual(buildHarnessProfilePatch(undefined, true), buildHarnessProfilePatch());
+});
+
+test('命令档位独立启用审批及子进程依赖，保持原生终端和持久 Shell 关闭', () => {
+  const plugin = join(tmpdir(), 'test commands.mjs');
+  for (const writable of [false, true]) {
+    const steps = buildHarnessProfilePatch(plugin, writable, true);
+    for (const id of ['persistent-pwsh', 'persistent-bash', 'terminal-pwsh', 'terminal-bash']) {
+      assert.ok(steps.some((entry) => 'id' in entry && entry.id === id && 'disabled' in entry && entry.disabled));
+    }
+    const insertion = JSON.stringify(steps.find((entry) => 'insert' in entry));
+    assert.equal(insertion.match(/dsh-user-approval/gu)?.length, 1);
+    assert.match(insertion, writable
+      ? /"inject":\["tools","fs","approval","sandboxPolicy","subprocess"\]/u
+      : /"inject":\["tools","approval","subprocess"\]/u);
+    assert.equal(insertion.includes('dsh-fs-sandbox'), writable);
+    assert.match(JSON.stringify(steps), /Use run_command for user-approved foreground commands/u);
+  }
+  assert.deepEqual(buildHarnessProfilePatch(undefined, true, true), buildHarnessProfilePatch());
 });

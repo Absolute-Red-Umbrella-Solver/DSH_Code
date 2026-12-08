@@ -7,6 +7,8 @@ import type { ChatActivity, ChatActivityUpdate, WorkspaceToolScope } from './too
 import type { ChatImageInput, ChatImageLabel } from './chatImages.ts';
 import type { ChatTokenUsage } from './chatUsage.ts';
 import type { ChatToolApproval, ToolApprovalDecision } from './toolApproval.ts';
+import type { ChatToolQuestion, ToolQuestionResponse } from './userQuestion.ts';
+import type { ChatTurnChanges } from './turnChanges.ts';
 export type { ChatActivity, ChatActivityUpdate, WorkspaceToolScope } from './toolActivity.ts';
 export {
   CHAT_IMAGE_MIME_TYPES, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGE_NAME_LENGTH, MAX_CHAT_IMAGES,
@@ -96,6 +98,7 @@ export type ChatMessage = {
   readonly images?: readonly ChatImageLabel[];
   /** 用户消息与回复之间展示本轮的工具活动。 */
   readonly activities?: readonly ChatActivity[];
+  readonly turnChanges?: ChatTurnChanges;
 };
 
 /** 聊天视图的完整快照。Webview 重建时可用它恢复渲染。 */
@@ -121,6 +124,8 @@ export type ChatState = {
   readonly authorization?: { readonly id: string; readonly files: readonly ChatAttachment[] };
   /** 模型工具的一次性写入审批，与手动引用授权独立。 */
   readonly toolApproval?: ChatToolApproval;
+  /** 当前轮等待用户回答的澄清，不进入聊天记录。 */
+  readonly toolQuestion?: ChatToolQuestion;
   /** 按提交 ID 确认，避免其它状态广播清空未被受理的输入草稿。 */
   readonly submission?: { readonly id: string; readonly accepted: boolean };
   /** 当前可使用原输入重试的失败轮次。 */
@@ -130,7 +135,7 @@ export type ChatState = {
 };
 
 export type WebviewToHostMessage =
-  | { readonly type: 'ready' | 'pickFiles' | 'configureApiKey' }
+  | { readonly type: 'ready' | 'pickFiles' | 'configureApiKey' | 'configureWorkspaceTools' }
   | { readonly type: 'newSession'; readonly requestId: string }
   | { readonly type: 'submit'; readonly requestId: string; readonly prompt: string; readonly images?: readonly ChatImageInput[] }
   | { readonly type: 'retry'; readonly requestId: string; readonly failedRequestId: string }
@@ -143,8 +148,11 @@ export type WebviewToHostMessage =
   | { readonly type: 'setReasoningEffort'; readonly effort: ReasoningEffort }
   | { readonly type: 'decidePermission'; readonly authorizationId: string; readonly allow: boolean }
   | { readonly type: 'decideToolApproval'; readonly approvalId: string; readonly decision: ToolApprovalDecision }
+  | { readonly type: 'answerToolQuestion'; readonly questionId: string; readonly response: ToolQuestionResponse }
   | { readonly type: 'openExternal'; readonly url: string }
   | { readonly type: 'openFile'; readonly path: string }
+  | { readonly type: 'openTurnDiff'; readonly reviewId: string; readonly path: string }
+  | { readonly type: 'revertTurn'; readonly reviewId: string }
   | { readonly type: 'copyCode'; readonly text: string };
 
 export type HostToWebviewMessage =

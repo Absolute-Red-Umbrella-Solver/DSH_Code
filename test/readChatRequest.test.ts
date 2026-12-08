@@ -62,6 +62,14 @@ test('密钥设置请求只打开宿主密码框，不接受 Webview 传来的�
   );
 });
 
+test('工具权限请求只打开宿主设置，不接受界面指定的权限或工作区', () => {
+  assert.deepEqual(
+    readChatRequest({ type: 'configureWorkspaceTools', writeEnabled: true, commandEnabled: true, path: '../unused' }),
+    { type: 'configureWorkspaceTools' },
+  );
+  assert.equal(readChatRequest({ type: 'setWorkspaceToolPermissions', writeEnabled: true }), undefined);
+});
+
 test('宿主拒收未知请求、非字符串输入和纯空白文本', () => {
   const rejectedValues = [
     null,
@@ -139,6 +147,17 @@ test('回复中的外链和路径都必须经宿主校验', () => {
   assert.deepEqual(readChatRequest({ type: 'openFile', path: 'src/app.ts:12-30', url: 'ignored' }),
     { type: 'openFile', path: 'src/app.ts:12-30' });
   assert.equal(readChatRequest({ type: 'openFile', path: '../app.ts' }), undefined);
+});
+
+test('审阅仅接受快照标识和规范化的工作区路径', () => {
+  const reviewId = 'ab000000-0000-4000-8000-000000000000';
+  const diff = { type: 'openTurnDiff', reviewId, path: 'src/示例.ts' };
+  assert.deepEqual(readChatRequest({ ...diff, before: 'ignored' }), diff);
+  assert.deepEqual(readChatRequest({ type: 'revertTurn', reviewId, path: 'ignored' }), { type: 'revertTurn', reviewId });
+  for (const path of ['../file.ts', 'C:/file.ts', './src/file.ts', 'src\\file.ts', 'src/file.ts:1', '/file.ts']) {
+    assert.equal(readChatRequest({ ...diff, path }), undefined);
+  }
+  assert.equal(readChatRequest({ type: 'revertTurn', reviewId: '../review' }), undefined);
 });
 
 test('复制回退保持代码原样，只接受限长文本', () => {
