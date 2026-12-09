@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import {
   TOOL_APPROVAL_TIMEOUT_MS,
   isToolApprovalId,
-  isToolApprovalOutcome,
+  isToolApprovalStatus,
   isToolCallId,
   isWriteToolName,
+  toToolApprovalOutcome,
   type ToolApprovalOutcome,
   type ToolApprovalRequest,
+  type ToolApprovalStatus,
   type WriteToolName,
 } from '../../shared/protocol/toolApproval.ts';
 import {
@@ -21,7 +23,7 @@ type ToolDisplay =
   | { readonly toolName: WriteToolName; readonly paths: readonly string[] }
   | { readonly toolName: typeof WORKSPACE_COMMAND_TOOL; readonly args: ReturnType<typeof readWorkspaceCommandArgs> };
 type ApprovalScope = { readonly write: boolean; readonly command: boolean };
-type Pending = { readonly request: ToolApprovalRequest; readonly finish: (outcome: ToolApprovalOutcome) => void };
+type Pending = { readonly request: ToolApprovalRequest; readonly finish: (status: ToolApprovalStatus) => void };
 const WRITE_ESCALATION = 'escalate sandbox to workspace-write: ';
 const DEFAULT_REASON = '模型请求临时写入当前工作区。';
 const MAX_TRACKED_CALLS = 64;
@@ -111,30 +113,30 @@ export class HarnessApprovalGate {
     } else {
       return { outcome: 'rejected' };
     }
-    const outcome = await new Promise<ToolApprovalOutcome>((resolve) => {
-      const finish = (decision: ToolApprovalOutcome) => {
+    const status = await new Promise<ToolApprovalStatus>((resolve) => {
+      const finish = (decision: ToolApprovalStatus) => {
         if (this.pending?.request !== request) return;
         this.pending = undefined;
         clearTimeout(timer);
         this.signal.removeEventListener('abort', onAbort);
-        this.publish({ type: 'approvalResolved', id: request.id, toolName: request.toolName, outcome: decision });
+        this.publish({ type: 'approvalResolved', id: request.id, toolName: request.toolName, status: decision });
         resolve(decision);
       };
       const onAbort = () => finish('cancelled');
-      const timer = setTimeout(() => finish('rejected'), TOOL_APPROVAL_TIMEOUT_MS);
+      const timer = setTimeout(() => finish('expired'), TOOL_APPROVAL_TIMEOUT_MS);
       this.pending = { request, finish };
       this.signal.addEventListener('abort', onAbort, { once: true });
       this.publish({ type: 'approval', sessionId, request });
     });
-    return { outcome };
+    return { outcome: toToolApprovalOutcome(status) };
   }
 
-  decide(id: unknown, outcome: unknown): void {
+  decide(id: unknown, status: unknown): void {
     const current = this.pending;
-    if (!current || !isToolApprovalId(id) || id !== current.request.id || !isToolApprovalOutcome(outcome)) return;
+    if (!current || !isToolApprovalId(id) || id !== current.request.id || !isToolApprovalStatus(status)) return;
     if (this.signal.aborted) current.finish('cancelled');
-    else if (Date.now() >= current.request.expiresAt) current.finish('rejected');
-    else current.finish(outcome);
+    else if (Date.now() >= current.request.expiresAt) current.finish('expired');
+    else current.finish(status);
   }
 
   /** 传输关闭、超时及停止均使未结算的批准失效。 */

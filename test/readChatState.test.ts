@@ -126,6 +126,22 @@ test('能力握手只接收已知能力，未知消息和旧快照保持兼容',
   assert.strictEqual(readChatState({ type: 'state', state: HARNESS_STATE }), HARNESS_STATE);
 });
 
+test('工作区策略独立于当前轮范围，并拒绝错误运行模式或无效开关', () => {
+  const state = {
+    ...HARNESS_STATE,
+    toolScope: { mode: 'isolated', reason: '当前轮次的工具加载失败' },
+    workspaceToolPolicy: { mode: 'workspace', folderName: 'fixture', commandEnabled: true },
+  };
+  assert.strictEqual(readChatState({ type: 'state', state }), state);
+  for (const invalid of [
+    { ...state, runtime: 'demo', modelId: 'deepseek-pro', toolScope: undefined },
+    { ...state, workspaceToolPolicy: { ...state.workspaceToolPolicy, commandEnabled: 'true' } },
+    { ...state, workspaceToolPolicy: { mode: 'isolated', reason: '' } },
+  ]) {
+    assert.equal(readChatState({ type: 'state', state: invalid }), undefined);
+  }
+});
+
 test('工具增量仅更新当前已入队的用户消息，不接收无效路径和迟到事件', () => {
   const running: ChatState = {
     ...HARNESS_STATE, status: 'running', activeRequestId: 'turn-current',

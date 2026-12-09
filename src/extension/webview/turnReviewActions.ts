@@ -6,6 +6,7 @@ import type { ChatConversation } from '../chat/ChatConversation.ts';
 import { workspaceSnapshotRoot } from '../harness/readHarnessLaunch.ts';
 import { TurnSnapshotStore } from '../harness/snapshots/turnSnapshots.ts';
 import { isLocalWorkspacePath } from '../harness/workspace/workspaceFiles.ts';
+import { currentWorkspaceRoot } from './workspaceAccess.ts';
 
 export const SNAPSHOT_SCHEME = 'dsh-snapshot';
 const REVERT_CONFIRMATION = '撤销修改';
@@ -142,18 +143,6 @@ export class TurnReviewActions implements TextDocumentContentProvider {
 
   private store(root: string): TurnSnapshotStore {
     return new TurnSnapshotStore(workspaceSnapshotRoot(this.storagePath), root);
-  }
-}
-
-function currentWorkspaceRoot(): string | undefined {
-  const uri = workspace.workspaceFolders?.[0]?.uri;
-  if (!workspace.isTrusted || !uri || uri.scheme !== 'file' || uri.authority || !isLocalWorkspacePath(uri.fsPath)) return;
-  try {
-    // 与 worker 的异步 realpath 使用同一种解析方式，Windows 盘符大小写也保持一致。
-    const root = realpathSync.native(uri.fsPath);
-    if (isLocalWorkspacePath(root)) return root;
-  } catch {
-    // 工作区已移除或路径不可访问。
   }
 }
 

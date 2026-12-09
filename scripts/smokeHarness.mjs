@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
 import { mkdtemp } from 'node:fs/promises';
-import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +10,7 @@ import { HarnessConversationRunner } from '../src/extension/harness/HarnessConve
 import { readHarnessWorkerEnvironment, storeHarnessApiKey } from '../src/extension/harness/harnessCredentials.ts';
 import { readHarnessLaunch } from '../src/extension/harness/readHarnessLaunch.ts';
 import { MAX_CHAT_IMAGE_BYTES } from '../src/shared/protocol/chatImages.ts';
+import { startHarnessModelFixture } from './fixtures/harnessModelFixture.mjs';
 import { checkHarnessQuestions } from './smokeHarnessQuestions.mjs';
 import { checkWorkspaceTools } from './smokeHarnessWorkspace.mjs';
 import { checkWorkspaceCommands } from './smokeHarnessWorkspaceCommand.mjs';
@@ -40,45 +39,6 @@ const INPUT_TOKENS = 16;
 const MODEL_USAGE = { inputTokens: 3, outputTokens: 6, cacheReadTokens: 11, cacheWriteTokens: 2 };
 const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4IcQFAAKKAOXfRqfmAAAAAElFTkSuQmCC';
 
-/** 模拟 DeepSeek Messages 的文本与工具 SSE，保留缓存用量和停止测试。 */
-function modelReply(model, { stalled = false, text = MOCK_REPLY, tools = [] } = {}) {
-  const events = [
-    {
-      type: 'message_start',
-      message: {
-        id: 'dsh-code-smoke-message',
-        type: 'message',
-        role: 'assistant',
-        model,
-        content: [],
-        usage: { input_tokens: 3, cache_read_input_tokens: 11, cache_creation_input_tokens: 2, output_tokens: 0 },
-      },
-    },
-  ];
-  if (tools.length) {
-    for (const [index, { id, name, args }] of tools.entries()) events.push(
-      { type: 'content_block_start', index, content_block: { type: 'tool_use', id, name, input: {} } },
-      { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(args) } },
-      { type: 'content_block_stop', index },
-    );
-  } else {
-    events.push(
-      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: stalled ? PARTIAL_REPLY : text } },
-    );
-    if (!stalled) events.push({ type: 'content_block_stop', index: 0 });
-  }
-  if (!stalled) events.push(
-    {
-      type: 'message_delta',
-      delta: { stop_reason: tools.length ? 'tool_use' : 'end_turn', stop_sequence: null },
-      usage: { output_tokens: 6 },
-    },
-    { type: 'message_stop' },
-  );
-  return events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
-}
-
 function matchMessageText(body, role, matches) {
   return body.messages.some((message) => message.role === role
     && (typeof message.content === 'string' ? matches(message.content)
@@ -86,57 +46,6 @@ function matchMessageText(body, role, matches) {
 }
 
 const messageHasText = (body, role, text) => matchMessageText(body, role, (content) => content === text);
-
-/** 固定使用回环地址和临时端口，记录模拟提供商实际收到的请求。 */
-async function startModelFixture() {
-  const requests = [];
-  const stalled = Promise.withResolvers();
-  const stalledClosed = Promise.withResolvers();
-  let activeKey = MOCK_KEY;
-  let respond;
-  const server = createServer(async (req, res) => {
-    if (req.method !== 'POST' || req.url !== '/v1/messages') {
-      res.writeHead(404).end();
-      return;
-    }
-    try {
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      requests.push(body);
-      if (req.headers['x-api-key'] !== activeKey || messageHasText(body, 'user', AUTH_FAILURE_PROMPT)) {
-        res.writeHead(401, { 'content-type': 'application/json' })
-          .end(JSON.stringify({ error: { type: 'authentication_error', message: 'Mock authentication failure' } }));
-        return;
-      }
-      if (matchMessageText({ messages: body.messages.slice(-1) }, 'user', (content) => content === CANCEL_PROMPT)) {
-        res.once('close', stalledClosed.resolve);
-        res.writeHead(200, { 'content-type': 'text/event-stream' }).write(modelReply(body.model, { stalled: true }));
-        stalled.resolve();
-        return;
-      }
-      res.writeHead(200, { 'content-type': 'text/event-stream' }).end(modelReply(body.model, respond?.(body)));
-    } catch {
-      res.writeHead(400).end();
-    }
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  return {
-    baseURL: `http://127.0.0.1:${server.address().port}`,
-    requests,
-    stalled: stalled.promise,
-    stalledClosed: stalledClosed.promise,
-    rotateKey(key) { activeKey = key; },
-    respondWith(responder) { respond = responder; },
-    async close() {
-      const closed = once(server, 'close');
-      server.close();
-      server.closeAllConnections();
-      await closed;
-    },
-  };
-}
 
 /** 记录真实的宿主状态广播，以区别入队回执和随后返回的回复。 */
 async function submit(conversation, requestId, prompt, images) {
@@ -307,7 +216,12 @@ const launch = await readHarnessLaunch({
   cliEntry: process.env.DSH_CODE_CLI_ENTRY,
   env: {},
 });
-const fixture = await startModelFixture();
+const fixture = await startHarnessModelFixture({
+  key: MOCK_KEY,
+  reply: MOCK_REPLY,
+  reject: (body) => messageHasText(body, 'user', AUTH_FAILURE_PROMPT),
+  stall: (body) => messageHasText({ messages: body.messages.slice(-1) }, 'user', CANCEL_PROMPT) ? PARTIAL_REPLY : undefined,
+});
 const savedValues = new Map();
 const secrets = {
   get: async (name) => savedValues.get(name),

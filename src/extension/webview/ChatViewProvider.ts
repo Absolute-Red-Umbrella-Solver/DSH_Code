@@ -1,5 +1,7 @@
 import { window, type Uri, type WebviewView, type WebviewViewProvider } from 'vscode';
-import type { EditorContextAction, HostToWebviewMessage } from '../../shared/protocol/chat.ts';
+import type {
+  EditorContextAction, HostToWebviewMessage, WorkspaceToolPolicyChange, WorkspaceToolScope,
+} from '../../shared/protocol/chat.ts';
 import type { ChatConversation } from '../chat/ChatConversation.ts';
 import { createEditorChatFile } from '../chat/EditorChatContext.ts';
 import { pickWorkspaceChatFiles, WorkspaceChatFileError } from '../chat/WorkspaceChatFiles.ts';
@@ -16,7 +18,8 @@ const EDITOR_DRAFTS = {
 
 type HostSettings = {
   readonly configureApiKey?: () => Promise<void>;
-  readonly configureWorkspaceTools?: (canApply: () => boolean) => Promise<void>;
+  readonly configureWorkspaceTools?: (canApply: () => boolean, change?: WorkspaceToolPolicyChange) => Promise<void>;
+  readonly readWorkspaceToolPolicy?: () => WorkspaceToolScope;
 };
 
 /** 负责聊天 Webview 的装载、消息路由和视图生命周期。会话状态由 ChatConversation 持有。 */
@@ -138,6 +141,9 @@ export class ChatViewProvider implements WebviewViewProvider {
       case 'configureWorkspaceTools':
         await this.openWorkspaceToolSettings();
         return;
+      case 'setWorkspaceToolPolicy':
+        await this.openWorkspaceToolSettings(request);
+        return;
       case 'openExternal':
         await this.confirmExternalLink(request.url);
         return;
@@ -212,18 +218,22 @@ export class ChatViewProvider implements WebviewViewProvider {
     }
   }
 
-  /** 原生权限选择结束时，忽略旧界面、旧会话或忙碌期间的确认。 */
-  async openWorkspaceToolSettings(): Promise<void> {
+  /** 原生确认结束时，忽略来自旧界面、旧会话或忙碌期间的请求。 */
+  async openWorkspaceToolSettings(change?: WorkspaceToolPolicyChange): Promise<void> {
     const { configureWorkspaceTools } = this.settings;
     if (!configureWorkspaceTools || this.configuringWorkspaceTools || this.conversation.busy
-      || this.conversation.snapshot.runtime !== 'harness') return;
+      || this.conversation.snapshot.runtime !== 'harness'
+      || this.settings.readWorkspaceToolPolicy?.().mode === 'isolated') return;
     this.configuringWorkspaceTools = true;
     const version = this.sessionVersion;
     const view = this.view;
     try {
-      await configureWorkspaceTools(() => view === this.view && version === this.sessionVersion && !this.conversation.busy);
+      await configureWorkspaceTools(
+        () => view === this.view && version === this.sessionVersion && !this.conversation.busy, change,
+      );
     } finally {
       this.configuringWorkspaceTools = false;
+      this.publishState();
     }
   }
 
@@ -248,7 +258,9 @@ export class ChatViewProvider implements WebviewViewProvider {
 
   /** 向当前视图发送会话快照。视图隐藏或销毁后会在下次握手时重新同步。 */
   publishState(): void {
-    this.post({ type: 'state', state: this.conversation.snapshot });
+    const state = this.conversation.snapshot;
+    const workspaceToolPolicy = this.settings.readWorkspaceToolPolicy?.();
+    this.post({ type: 'state', state: workspaceToolPolicy ? { ...state, workspaceToolPolicy } : state });
   }
 
   private post(message: HostToWebviewMessage): void {

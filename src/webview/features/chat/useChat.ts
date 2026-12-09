@@ -11,6 +11,7 @@ import {
   type EditorContextAction,
   type PermissionMode,
   type ReasoningEffort,
+  type WorkspaceToolPolicyChange,
 } from "../../../shared/protocol/chat.ts";
 import type { ToolApprovalDecision } from "../../../shared/protocol/toolApproval.ts";
 import type { ToolQuestionResponse } from "../../../shared/protocol/userQuestion.ts";
@@ -60,6 +61,7 @@ export function useChat() {
   const stopping = state?.stopping === true;
   const canStop = status === "running" && activeRequestId !== undefined && !stopping;
   const canConfigure = state !== null && !waiting && status !== "running" && status !== "awaitingPermission";
+  const workspaceToolPolicy = state?.workspaceToolPolicy ?? state?.toolScope;
   const imageDraft = useChatImages({
     supported: supportsChatImages(state?.runtime, state?.modelId),
     enabled: canConfigure,
@@ -224,8 +226,15 @@ export function useChat() {
 
   /** 决定只绑定当前工具审批，不经过附件授权通道。 */
   function decideToolApproval(approvalId: string, decision: ToolApprovalDecision): void {
-    if (status === "running" && !stopping && state?.toolApproval?.id === approvalId) {
+    if (status === "running" && !stopping && state?.toolApproval?.id === approvalId && !state.toolApproval.submitted) {
       postToHost({ type: "decideToolApproval", approvalId, decision });
+    }
+  }
+
+  /** 只提交策略意图，以宿主确认后的快照作为开关状态。 */
+  function setWorkspaceToolPolicy(change: WorkspaceToolPolicyChange): void {
+    if (canConfigure && !actions.busy && state?.runtime === "harness" && workspaceToolPolicy?.mode === "workspace") {
+      postToHost({ type: "setWorkspaceToolPolicy", ...change });
     }
   }
 
@@ -255,6 +264,7 @@ export function useChat() {
     runtime: state?.runtime,
     showToolActivity,
     toolScope: state?.toolScope,
+    workspaceToolPolicy,
     messages: state?.messages ?? EMPTY_MESSAGES,
     attachments,
     modelId: state?.modelId ?? INITIAL_MODEL.id,
@@ -264,6 +274,7 @@ export function useChat() {
     context: state?.context,
     authorization: state?.authorization,
     toolApproval: stopping ? undefined : state?.toolApproval,
+    toolApprovalResult: state?.toolApprovalResult,
     toolQuestion: stopping ? undefined : state?.toolQuestion,
     answerToolQuestion,
     status,
@@ -286,6 +297,7 @@ export function useChat() {
     stop,
     decidePermission,
     decideToolApproval,
+    setWorkspaceToolPolicy,
     configureApiKey,
     pickFiles: () => postToHost({ type: "pickFiles" }),
     prepareEditorContext: (action: EditorContextAction) => postToHost({ type: "prepareEditorContext", action }),

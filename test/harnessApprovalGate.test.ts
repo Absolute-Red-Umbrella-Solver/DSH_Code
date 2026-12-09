@@ -44,13 +44,14 @@ test('匹配调用只投影路径、理由和标识，按本次审批 ID 结算�
   assert.deepEqual(readToolApprovalRequest(approval)?.paths, [target]);
   assert.equal(approval.reason, 'Update the fixture. [已脱敏]');
   assert.doesNotMatch(JSON.stringify(approval), /fixture-private/);
-  gate.decide('unrelated-approval', 'allowed-once');
+  gate.decide('unrelated-approval', 'approved');
+  gate.decide(approval.id, 'allow-always');
   assert.equal(events.length, 1);
-  gate.decide(approval.id, 'allowed-once');
+  gate.decide(approval.id, 'approved');
   gate.decide(approval.id, 'rejected');
   assert.deepEqual(await first, { outcome: 'allowed-once' });
   assert.deepEqual(events.at(-1), {
-    type: 'approvalResolved', id: approval.id, toolName: 'write', outcome: 'allowed-once',
+    type: 'approvalResolved', id: approval.id, toolName: 'write', status: 'approved',
   });
 
   const second = gate.request({ ...CALL, callId: 'toolu_unknown' });
@@ -58,7 +59,7 @@ test('匹配调用只投影路径、理由和标识，按本次审批 ID 结算�
   assert.notEqual(uncorrelated.id, approval.id);
   assert.deepEqual(uncorrelated.paths, []);
   assert.equal(uncorrelated.reason, 'Update the fixture.');
-  gate.decide(approval.id, 'allowed-once');
+  gate.decide(approval.id, 'approved');
   gate.decide(uncorrelated.id, 'rejected');
   assert.deepEqual(await second, { outcome: 'rejected' });
   gate.close();
@@ -73,14 +74,16 @@ test('缺少界面或决定时 60 秒自动拒绝，过期决定和停止无法�
   assert.equal(events.length, 1);
   t.mock.timers.tick(1);
   assert.deepEqual(await timed, { outcome: 'rejected' });
-  gate.decide(approval.id, 'allowed-once');
+  gate.decide(approval.id, 'approved');
   assert.equal(events.length, 2);
+  assert.deepEqual(events.at(-1), { type: 'approvalResolved', id: approval.id, toolName: 'write', status: 'expired' });
 
   const stopping = gate.request(CALL);
   const last = sentApproval(events);
   controller.abort();
-  gate.decide(last.id, 'allowed-once');
+  gate.decide(last.id, 'approved');
   assert.deepEqual(await stopping, { outcome: 'cancelled' });
+  assert.deepEqual(events.at(-1), { type: 'approvalResolved', id: last.id, toolName: 'write', status: 'cancelled' });
   assert.deepEqual(await gate.request(CALL), { outcome: 'cancelled' });
   gate.close();
 });
@@ -127,10 +130,10 @@ test('命令审批精确绑定本轮会话、调用、原始命令、目录与�
   assert.ok(approval?.toolName === 'run_command');
   assert.deepEqual(approval.command, command);
   assert.deepEqual(approval.paths, []);
-  gate.decide(approval.id, 'allowed-once');
+  gate.decide(approval.id, 'approved');
   assert.deepEqual(await pending, { outcome: 'allowed-once' });
   assert.deepEqual(await gate.request(call), { outcome: 'rejected' });
-  assert.deepEqual(events.at(-1), { type: 'approvalResolved', id: approval.id, toolName: 'run_command', outcome: 'allowed-once' });
+  assert.deepEqual(events.at(-1), { type: 'approvalResolved', id: approval.id, toolName: 'run_command', status: 'approved' });
   gate.close();
 });
 

@@ -292,7 +292,7 @@ process.on('message', (value: unknown) => {
       return;
     }
     if (value.type === 'approvalDecision') {
-      if ('id' in value && 'outcome' in value) approvals?.decide(value.id, value.outcome);
+      if ('id' in value && 'status' in value) approvals?.decide(value.id, value.status);
       return;
     }
     if (value.type === 'questionDecision') {

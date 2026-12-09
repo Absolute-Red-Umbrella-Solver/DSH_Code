@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import type { ChatActivity } from '../../shared/protocol/chat.ts';
 import { readChatActivity } from '../../shared/protocol/toolActivity.ts';
 import {
-  isToolApprovalOutcome, isWriteToolName, readToolApprovalRequest, type ToolApprovalOutcome, type ToolApprovalRequest,
+  isToolApprovalStatus, isWriteToolName, readToolApprovalRequest, toToolApprovalOutcome,
+  type ToolApprovalName, type ToolApprovalRequest, type ToolApprovalResolution, type ToolApprovalStatus,
 } from '../../shared/protocol/toolApproval.ts';
 import { WORKSPACE_COMMAND_TOOL } from '../../shared/protocol/workspaceCommand.ts';
 import { readChatTurnChanges } from '../../shared/protocol/turnChanges.ts';
@@ -27,8 +28,9 @@ type WorkerOptions = {
   readonly env?: NodeJS.ProcessEnv;
   readonly onAccepted: (sessionId: string) => void;
   readonly onActivity?: (activity: ChatActivity) => void;
-  readonly onApproval?: (request: ToolApprovalRequest, decide: (outcome: ToolApprovalOutcome) => void) => void;
-  readonly onApprovalClosed?: (id: string) => void;
+  readonly onApproval?: (request: ToolApprovalRequest, decide: (status: ToolApprovalStatus) => void, eligible: boolean) => void;
+  readonly onApprovalClosed?: (resolution: ToolApprovalResolution) => void;
+  readonly canApprove?: (root: string, tool: ToolApprovalName) => boolean;
   readonly approveTargets?: (root: string, paths: readonly string[]) => boolean;
   readonly onQuestion?: (question: ToolQuestion, respond: (response: ToolQuestionResponse) => void) => void;
   readonly onQuestionClosed?: (id: string, outcome: ToolQuestionOutcome) => void;
@@ -45,7 +47,7 @@ type WorkerOptions = {
 export async function runHarnessWorker(
   launch: HarnessLaunch,
   turn: WorkerTurn,
-  { env = process.env, onAccepted, onActivity, onApproval, onApprovalClosed, approveTargets,
+  { env = process.env, onAccepted, onActivity, onApproval, onApprovalClosed, canApprove, approveTargets,
     onQuestion, onQuestionClosed, signal, diagnostics }: WorkerOptions,
 ): Promise<HarnessWorkerReply> {
   if (signal?.aborted) return { ok: false, error: CANCELLED };
@@ -79,8 +81,9 @@ export async function runHarnessWorker(
     let stopReason: string | undefined;
     let forceStop: NodeJS.Timeout | undefined;
     let closed = false;
+    let earlyApproval: { readonly sessionId: string; readonly request: ToolApprovalRequest } | undefined;
     let pendingApproval: ToolApprovalRequest | undefined;
-    let approvalAnswered = false;
+    let submittedApproval: ToolApprovalStatus | undefined;
     let pendingQuestion: ToolQuestion | undefined;
     let questionAnswered = false;
 
@@ -112,33 +115,42 @@ export async function runHarnessWorker(
       else respond({ cancelled: true });
     }
 
-    function closeApproval(outcome: ToolApprovalOutcome): void {
+    function closeApproval(status: ToolApprovalStatus): void {
       const pending = pendingApproval;
       if (!pending) return;
       pendingApproval = undefined;
-      diagnostics?.recordApproval(pending.toolName, outcome);
-      onApprovalClosed?.(pending.id);
+      diagnostics?.recordApproval(pending.toolName, toToolApprovalOutcome(status));
+      onApprovalClosed?.({ id: pending.id, toolName: pending.toolName, status });
     }
 
     function receiveApproval(approval: ToolApprovalRequest): void {
       if (pendingApproval || stopReason || !child.connected) return;
       pendingApproval = approval;
-      approvalAnswered = false;
-      const decide = (outcome: ToolApprovalOutcome) => {
-        if (pendingApproval !== approval || approvalAnswered || !child.connected || stopReason) return;
-        approvalAnswered = true;
-        if (outcome === 'allowed-once' && isWriteToolName(approval.toolName) && approveTargets
-          && !approveTargets(cwd, approval.paths)) outcome = 'rejected';
+      submittedApproval = undefined;
+
+      function allowed(checkTargets = false): boolean {
+        try {
+          if (canApprove && !canApprove(cwd, approval.toolName)) return false;
+          return !checkTargets || !isWriteToolName(approval.toolName) || !approveTargets || approveTargets(cwd, approval.paths);
+        } catch {
+          return false;
+        }
+      }
+
+      const decide = (status: ToolApprovalStatus) => {
+        if (pendingApproval !== approval || submittedApproval || !child.connected || stopReason || !isToolApprovalStatus(status)) return;
+        if (signal?.aborted) status = 'cancelled';
+        else if (Date.now() >= approval.expiresAt) status = 'expired';
+        else if (status === 'approved' && !allowed(true)) status = 'blocked';
+        submittedApproval = status;
         const command: HarnessWorkerCommand = {
-          type: 'approvalDecision',
-          id: approval.id,
-          outcome: signal?.aborted ? 'cancelled' : Date.now() >= approval.expiresAt ? 'rejected' : outcome,
+          type: 'approvalDecision', id: approval.id, status,
         };
         child.send(command, (error) => {
           if (error) stop('无法将审批结果发送给 Harness 工作进程。');
         });
       };
-      if (onApproval && !pendingQuestion) onApproval(approval, decide);
+      if (onApproval && !pendingQuestion) onApproval(approval, decide, allowed());
       else decide('rejected');
     }
 
@@ -177,18 +189,21 @@ export async function runHarnessWorker(
           return;
         }
         if (message.type === 'approval') {
-          if (workspacePlugin && typeof message.sessionId === 'string' && message.sessionId
-            && (sessionId === undefined || sessionId === message.sessionId)) {
-            const approval = readToolApprovalRequest(message.request);
-            if (approval && (approval.toolName === WORKSPACE_COMMAND_TOOL ? workspaceCommand : workspaceWrite)) {
-              receiveApproval(approval);
-            }
+          if (!workspacePlugin || typeof message.sessionId !== 'string' || !message.sessionId) return;
+          const approval = readToolApprovalRequest(message.request);
+          if (!approval || !(approval.toolName === WORKSPACE_COMMAND_TOOL ? workspaceCommand : workspaceWrite)) return;
+          if (sessionId === message.sessionId) receiveApproval(approval);
+          // 审批可能先于队列回执到达。等会话标识确认后才交给界面。
+          else if (sessionId === undefined && !earlyApproval && (!turn.sessionId || turn.sessionId === message.sessionId)) {
+            earlyApproval = { sessionId: message.sessionId, request: approval };
           }
           return;
         }
         if (message.type === 'approvalResolved') {
+          if (!isToolApprovalStatus(message.status)) return;
+          if (earlyApproval?.request.id === message.id && earlyApproval.request.toolName === message.toolName) earlyApproval = undefined;
           if (pendingApproval?.id === message.id && pendingApproval.toolName === message.toolName
-            && isToolApprovalOutcome(message.outcome)) closeApproval(message.outcome);
+            && (message.status !== 'approved' || submittedApproval === 'approved')) closeApproval(message.status);
           return;
         }
         if (message.type === 'question') {
@@ -207,6 +222,9 @@ export async function runHarnessWorker(
           || !message.sessionId || sessionId !== undefined) return;
         sessionId = message.sessionId;
         onAccepted(sessionId);
+        const queued = earlyApproval;
+        earlyApproval = undefined;
+        if (queued?.sessionId === sessionId) receiveApproval(queued.request);
       } else if (typeof message.ok === 'boolean') {
         const { workspaceVersions, ...result } = message;
         const entries = workspacePlugin && message.ok && message.sessionId === sessionId

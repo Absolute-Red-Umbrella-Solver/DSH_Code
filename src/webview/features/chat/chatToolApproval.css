@@ -1,3 +1,21 @@
+.chat-tool-approval:focus-visible {
+  outline: 1px solid var(--dsh-focus);
+  outline-offset: 1px;
+}
+
+.chat-tool-approval__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 3px 8px;
+}
+
+.chat-tool-approval__header > span {
+  color: var(--vscode-editorWarning-foreground, #976318);
+  font-size: 11px;
+}
+
 .chat-tool-approval__notice {
   margin: 0;
   color: var(--dsh-muted);
@@ -65,3 +83,25 @@
   scrollbar-width: thin;
 }
 
+.chat-tool-approval-result[data-approval-status] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0 6px;
+  color: var(--dsh-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.chat-tool-approval-result > svg {
+  flex: 0 0 auto;
+}
+
+.chat-tool-approval-result[data-approval-status="approved"] > svg {
+  color: var(--vscode-testing-iconPassed, #237c50);
+}
+
+.chat-tool-approval-result[data-approval-status="blocked"] > svg,
+.chat-tool-approval-result[data-approval-status="expired"] > svg {
+  color: var(--vscode-editorWarning-foreground, #976318);
+}

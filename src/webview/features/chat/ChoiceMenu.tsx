@@ -15,6 +15,7 @@ interface ChoiceMenuProps<Value extends string> {
   readonly disabled: boolean;
   readonly icon: LucideIcon;
   readonly align?: "left" | "right";
+  readonly compact?: boolean;
   readonly onChange: (value: Value) => void;
 }
 
@@ -30,6 +31,7 @@ export function ChoiceMenu<Value extends string>({
   disabled,
   icon: Icon,
   align = "left",
+  compact = false,
   onChange,
 }: ChoiceMenuProps<Value>) {
   const menuId = useId();
@@ -86,7 +88,7 @@ export function ChoiceMenu<Value extends string>({
   }
 
   return (
-    <div className="choice-menu" onBlur={closeOnBlur} onKeyDown={navigate}>
+    <div className={compact ? "choice-menu choice-menu--compact" : "choice-menu"} onBlur={closeOnBlur} onKeyDown={navigate}>
       <button
         aria-controls={expanded ? menuId : undefined}
         aria-description={selectedLabel}

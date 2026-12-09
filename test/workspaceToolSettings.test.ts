@@ -120,3 +120,47 @@ test('工具权限在忙碌、工作区变化或失去信任后不会保存', as
   assert.equal(window.picks, 3);
   assert.deepEqual(workspace.changes, []);
 });
+
+test('输入栏指定工具和目标状态，开启须原生确认，重复设置不再次提示', async () => {
+  reset();
+  const change = { tool: 'write', enabled: true } as const;
+  await configureWorkspaceTools(() => true, change);
+  assert.deepEqual(workspace.changes, []);
+  assert.equal(window.warnings[0][0], '开启文件写入？');
+  assert.equal(window.warnings[0][1].modal, true);
+
+  window.confirm = () => '开启';
+  await configureWorkspaceTools(() => true, change);
+  await configureWorkspaceTools(() => true, change);
+  assert.deepEqual(workspace.changes, [['workspace.write', true, ConfigurationTarget.Global]]);
+  assert.deepEqual(readWorkspaceToolSettings(), { writeEnabled: true, commandEnabled: false });
+  assert.equal(window.picks, 0);
+  assert.equal(window.warnings.length, 2);
+
+  await configureWorkspaceTools(() => true, { ...change, enabled: false });
+  assert.deepEqual(workspace.changes[1], ['workspace.write', false, ConfigurationTarget.Global]);
+  assert.equal(window.warnings.length, 2);
+});
+
+test('输入栏无法绕过本机信任、会话有效性或修改冲突检查', async () => {
+  reset();
+  const change = { tool: 'command', enabled: true } as const;
+  workspace.isTrusted = false;
+  await configureWorkspaceTools(() => true, change);
+  assert.equal(window.warnings.length, 0);
+
+  workspace.isTrusted = true;
+  let valid = true;
+  window.confirm = () => {
+    valid = false;
+    return '开启';
+  };
+  await configureWorkspaceTools(() => valid, change);
+  window.confirm = () => {
+    // 确认框打开期间，用户从 VS Code 设置中改变了同一档位。
+    workspace.load['workspace.command'] = true;
+    return '开启';
+  };
+  await configureWorkspaceTools(() => true, change);
+  assert.deepEqual(workspace.changes, []);
+});

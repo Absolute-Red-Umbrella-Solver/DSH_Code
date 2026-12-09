@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { ContextUsage } from '../../shared/protocol/chat.ts';
+import type { ToolApprovalName } from '../../shared/protocol/toolApproval.ts';
 import type { PromptEvents, PromptInput, RunPrompt } from '../chat/ChatConversation.ts';
 import { runDemoPrompt } from '../chat/runDemoPrompt.ts';
 import type { StoredChatSession } from '../chat/sessionStore.ts';
@@ -24,6 +25,7 @@ export class HarnessConversationRunner {
   private readonly readWorkerEnvironment: () => Promise<NodeJS.ProcessEnv>;
   private readonly diagnostics?: HarnessDiagnostics;
   private readonly approveTargets?: (root: string, paths: readonly string[]) => boolean;
+  private readonly canApprove?: (root: string, tool: ToolApprovalName) => boolean;
   private pending: ReturnType<RunPrompt> | undefined;
 
   /**
@@ -35,11 +37,13 @@ export class HarnessConversationRunner {
     readWorkerEnvironment: () => Promise<NodeJS.ProcessEnv> = async () => process.env,
     diagnostics?: HarnessDiagnostics,
     approveTargets?: (root: string, paths: readonly string[]) => boolean,
+    canApprove?: (root: string, tool: ToolApprovalName) => boolean,
   ) {
     this.readLaunch = readLaunch;
     this.readWorkerEnvironment = readWorkerEnvironment;
     this.diagnostics = diagnostics;
     this.approveTargets = approveTargets;
+    this.canApprove = canApprove;
   }
 
   readonly run: RunPrompt = (input, accept, resetUsage, turnSignal, events) => {
@@ -132,6 +136,7 @@ export class HarnessConversationRunner {
       onActivity: events?.activity,
       onApproval: events?.approval,
       onApprovalClosed: events?.approvalClosed,
+      canApprove: this.canApprove,
       approveTargets: this.approveTargets,
       onQuestion: events?.question,
       onQuestionClosed: events?.questionClosed,

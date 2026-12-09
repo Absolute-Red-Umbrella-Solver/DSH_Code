@@ -14,7 +14,7 @@ import { readChatImageLabels } from "../../../shared/protocol/chatImages.ts";
 import { readChatTokenUsage } from "../../../shared/protocol/chatUsage.ts";
 import { readChatTurnChanges } from "../../../shared/protocol/turnChanges.ts";
 import { MAX_TURN_ACTIVITIES, isWorkspaceToolScope, readChatActivity, upsertChatActivity } from "../../../shared/protocol/toolActivity.ts";
-import { readChatToolApproval } from "../../../shared/protocol/toolApproval.ts";
+import { readChatToolApproval, readChatToolApprovalResult } from "../../../shared/protocol/toolApproval.ts";
 import { readChatToolQuestion } from "../../../shared/protocol/userQuestion.ts";
 
 /**
@@ -76,8 +76,11 @@ function isChatState(value: unknown): value is ChatState {
   const {
     runtime, status, messages, modelId, permissionMode, attachments, context,
     authorization, submission, retry, error, activeRequestId, stopping, stopped, reasoningEffort, contextResetAt,
-    toolApproval, toolQuestion, toolScope,
+    toolApproval, toolApprovalResult, toolQuestion, toolScope, workspaceToolPolicy,
   } = value;
+  const pendingApproval = readChatToolApproval(toolApproval);
+  const approvalResult = readChatToolApprovalResult(toolApprovalResult);
+  const validScope = isWorkspaceToolScope(toolScope);
   return (
     (runtime === "demo" || runtime === "harness") &&
     (status === "idle" || status === "running" || status === "awaitingPermission" || status === "error") &&
@@ -91,10 +94,14 @@ function isChatState(value: unknown): value is ChatState {
     isContextUsage(context) &&
     (runtime === "demo" || context.source !== "estimate") &&
     (authorization === undefined ? status !== "awaitingPermission" : isAuthorization(authorization)) &&
-    (toolApproval === undefined || runtime === "harness" && status === "running" &&
-      activeRequestId !== undefined && readChatToolApproval(toolApproval)?.requestId === activeRequestId) &&
+    (toolApproval === undefined || runtime === "harness" && status === "running" && !stopping
+      && authorization === undefined && pendingApproval !== undefined && pendingApproval.requestId === activeRequestId
+      && validScope && toolScope.mode === "workspace"
+      && (pendingApproval.toolName === "run_command" ? toolScope.commandEnabled === true : toolScope.writeEnabled === true)) &&
+    (toolApprovalResult === undefined || runtime === "harness" && toolApproval === undefined
+      && approvalResult !== undefined && (activeRequestId === undefined || approvalResult.requestId === activeRequestId)) &&
     (toolQuestion === undefined || runtime === "harness" && status === "running" && !stopping
-      && isWorkspaceToolScope(toolScope) && toolScope.mode === "workspace"
+      && validScope && toolScope.mode === "workspace"
       && toolApproval === undefined && authorization === undefined && activeRequestId !== undefined
       && readChatToolQuestion(toolQuestion)?.requestId === activeRequestId) &&
     (submission === undefined || isSubmission(submission)) &&
@@ -102,7 +109,8 @@ function isChatState(value: unknown): value is ChatState {
     (activeRequestId === undefined || (status === "running" || status === "awaitingPermission") && isRequestId(activeRequestId)) &&
     (stopping === undefined || stopping === true && status === "running" && activeRequestId !== undefined) &&
     (stopped === undefined || stopped === true && status === "idle") &&
-    (toolScope === undefined || runtime === "harness" && isWorkspaceToolScope(toolScope)) &&
+    (toolScope === undefined || runtime === "harness" && validScope) &&
+    (workspaceToolPolicy === undefined || runtime === "harness" && isWorkspaceToolScope(workspaceToolPolicy)) &&
     (error === undefined || typeof error === "string")
   );
 }

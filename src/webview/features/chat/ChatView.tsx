@@ -6,7 +6,7 @@ import { ChatActivityTimeline } from "./ChatActivityTimeline.tsx";
 import { ChatAttachmentList } from "./ChatAttachmentList.tsx";
 import { ChatComposer } from "./ChatComposer.tsx";
 import { ChatImageReferences } from "./ChatImages.tsx";
-import { ChatToolApproval } from "./ChatToolApproval.tsx";
+import { ChatToolApproval, ChatToolApprovalResult } from "./ChatToolApproval.tsx";
 import { ChatToolQuestion } from "./ChatToolQuestion.tsx";
 import { EditorContextActions } from "./EditorContextActions.tsx";
 import { MessageMarkdown, type MessageMarkdownActions } from "./MessageMarkdown.tsx";
@@ -32,6 +32,8 @@ export function ChatView() {
   const RuntimeIcon = isDemo ? FlaskConical : Plug;
   const runtimeLabel = isDemo ? "本地演示" : "Harness SDK";
   const historyRef = useRef<HTMLDivElement>(null);
+  const toolApprovalRef = useRef<HTMLElement>(null);
+  const approvalTriggerRef = useRef<HTMLButtonElement>(null);
   const followHistory = useRef(true);
   const { canStop, stop } = chat;
 
@@ -149,8 +151,15 @@ export function ChatView() {
         </div>
         <div className="chat__sr-only" role="status">{chat.toolQuestion ? "DeepSeek 等待澄清" : ""}</div>
         {chat.toolApproval && (
-          <ChatToolApproval approval={chat.toolApproval} decide={chat.decideToolApproval} key={chat.toolApproval.id} />
+          <ChatToolApproval
+            approval={chat.toolApproval}
+            decide={chat.decideToolApproval}
+            key={chat.toolApproval.id}
+            panelRef={toolApprovalRef}
+            returnFocusRef={approvalTriggerRef}
+          />
         )}
+        <ChatToolApprovalResult result={chat.toolApprovalResult} />
         {chat.toolQuestion && (
           <ChatToolQuestion question={chat.toolQuestion} respond={chat.answerToolQuestion} key={chat.toolQuestion.id} />
         )}
@@ -161,7 +170,11 @@ export function ChatView() {
             sendToModel={chat.runtime === "harness"}
           />
         )}
-        <ChatComposer chat={chat} />
+        <ChatComposer
+          approvalTriggerRef={approvalTriggerRef}
+          chat={chat}
+          showToolApproval={() => toolApprovalRef.current?.focus()}
+        />
       </div>
     </main>
   );

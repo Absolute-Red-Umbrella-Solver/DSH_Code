@@ -1,17 +1,41 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, ShieldAlert, X } from "lucide-react";
-import type { ChatToolApproval as PendingToolApproval, ToolApprovalDecision } from "../../../shared/protocol/toolApproval.ts";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { Check, Clock3, ShieldAlert, X, type LucideIcon } from "lucide-react";
+import type {
+  ChatToolApproval as PendingToolApproval, ChatToolApprovalResult as ApprovalResult, ToolApprovalDecision,
+} from "../../../shared/protocol/toolApproval.ts";
 import "./chatToolApproval.css";
 
+export const TOOL_APPROVAL_PANEL_ID = "tool-approval-panel";
+const RESULT_LABELS = {
+  approved: { icon: Check, label: "已批准" },
+  rejected: { icon: X, label: "已拒绝" },
+  expired: { icon: Clock3, label: "审批已超时" },
+  cancelled: { icon: X, label: "审批已取消" },
+  blocked: { icon: ShieldAlert, label: "权限校验未通过" },
+} satisfies Record<ApprovalResult["status"], { icon: LucideIcon; label: string }>;
+
 /** 工具审批只提交一次决定，拒绝、超时与停止由宿主结算。 */
-export function ChatToolApproval({ approval, decide }: {
+export function ChatToolApproval({ approval, decide, panelRef, returnFocusRef }: {
   readonly approval: PendingToolApproval;
   readonly decide: (approvalId: string, decision: ToolApprovalDecision) => void;
+  readonly panelRef?: RefObject<HTMLElement | null>;
+  readonly returnFocusRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const { id, expiresAt } = approval;
   const [seconds, setSeconds] = useState(() => secondsUntil(expiresAt));
-  const [submitted, setSubmitted] = useState(false);
+  const [decisionSent, setDecisionSent] = useState(false);
   const sending = useRef(false);
+  const submitted = approval.submitted === true || decisionSent;
+
+  const registerPanel = useCallback((panel: HTMLElement | null) => {
+    if (!panel) return;
+    if (panelRef) panelRef.current = panel;
+    return () => {
+      if (panelRef) panelRef.current = null;
+      // 在卡片移除前检查焦点，保留输入框或工具栏里已经移动的焦点。
+      if (panel.contains(panel.ownerDocument.activeElement)) returnFocusRef?.current?.focus();
+    };
+  }, [panelRef, returnFocusRef]);
 
   useEffect(() => {
     if (submitted) return;
@@ -24,13 +48,15 @@ export function ChatToolApproval({ approval, decide }: {
   }, [expiresAt, submitted]);
 
   function choose(decision: ToolApprovalDecision): void {
-    if (sending.current) return;
+    if (sending.current || submitted) return;
     if (Date.now() >= expiresAt) {
       setSeconds(0);
       return;
     }
     sending.current = true;
-    setSubmitted(true);
+    setDecisionSent(true);
+    const panel = panelRef?.current;
+    if (panel?.contains(panel.ownerDocument.activeElement)) panel.focus();
     decide(id, decision);
   }
 
@@ -38,11 +64,20 @@ export function ChatToolApproval({ approval, decide }: {
   const status = submitted ? "已提交决定" : "审批已超时";
   const isCommand = approval.toolName === "run_command";
   return (
-    <section aria-labelledby="tool-approval-heading" className="permission-prompt chat-tool-approval">
-      <h2 className="permission-prompt__heading" id="tool-approval-heading">
-        <ShieldAlert aria-hidden="true" size={15} />
-        {isCommand ? "工作区命令审批" : "工作区写入审批"}
-      </h2>
+    <section
+      aria-labelledby="tool-approval-heading"
+      className="permission-prompt chat-tool-approval"
+      id={TOOL_APPROVAL_PANEL_ID}
+      ref={registerPanel}
+      tabIndex={-1}
+    >
+      <div className="chat-tool-approval__header">
+        <h2 className="permission-prompt__heading" id="tool-approval-heading">
+          <ShieldAlert aria-hidden="true" size={15} />
+          {isCommand ? "工作区命令审批" : "工作区写入审批"}
+        </h2>
+        {!disabled && <span>待审批</span>}
+      </div>
       {isCommand && (
         <p className="chat-tool-approval__notice">以本机用户权限运行，可访问工作区外的文件和网络。文件改动无法通过面板撤销。</p>
       )}
@@ -85,6 +120,21 @@ export function ChatToolApproval({ approval, decide }: {
         </div>
       </div>
     </section>
+  );
+}
+
+/** 审批结果独立于工具活动，避免把允许一次误当成写入或命令执行成功。 */
+export function ChatToolApprovalResult({ result }: { readonly result?: ApprovalResult }) {
+  const feedback = result && RESULT_LABELS[result.status];
+  return (
+    <div className="chat-tool-approval-result" data-approval-status={result?.status} role="status">
+      {result && feedback && (
+        <>
+          <feedback.icon aria-hidden="true" size={14} />
+          <span>{result.toolName === "run_command" ? "命令审批" : "写入审批"} · <strong>{feedback.label}</strong></span>
+        </>
+      )}
+    </div>
   );
 }
 

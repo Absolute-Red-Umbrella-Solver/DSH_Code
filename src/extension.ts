@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import type { ChatRuntime } from './shared/protocol/chat.ts';
+import type { ChatRuntime, WorkspaceToolScope } from './shared/protocol/chat.ts';
 import { ChatConversation } from './extension/chat/ChatConversation.ts';
 import { runDemoPrompt } from './extension/chat/runDemoPrompt.ts';
 import { ChatSessionStore } from './extension/chat/sessionStore.ts';
@@ -11,6 +11,7 @@ import { HarnessDiagnostics } from './extension/harness/harnessDiagnostics.ts';
 import { initialWorkspaceToolScope, readHarnessLaunch } from './extension/harness/readHarnessLaunch.ts';
 import { ChatViewProvider } from './extension/webview/ChatViewProvider.ts';
 import { approveWorkspaceTargets, SNAPSHOT_SCHEME, TurnReviewActions } from './extension/webview/turnReviewActions.ts';
+import { canApproveWorkspaceTool } from './extension/webview/workspaceAccess.ts';
 import {
   affectsWorkspaceToolSettings, configureWorkspaceTools, readWorkspaceToolSettings,
 } from './extension/webview/workspaceToolSettings.ts';
@@ -28,14 +29,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const diagnostics = new HarnessDiagnostics();
   const readLaunch = runtime === 'harness' ? createHarnessLaunchReader(context, storagePath) : undefined;
   const runner = readLaunch && new HarnessConversationRunner(
-    readLaunch, () => readHarnessWorkerEnvironment(context.secrets), diagnostics, approveWorkspaceTargets,
+    readLaunch, () => readHarnessWorkerEnvironment(context.secrets), diagnostics, approveWorkspaceTargets, canApproveWorkspaceTool,
   );
   const store = storagePath ? new ChatSessionStore(storagePath, runtime, () => {
     void vscode.window.showWarningMessage('无法保存本地聊天记录，请检查 VS Code 数据目录。');
   }) : undefined;
+  const readWorkspaceToolPolicy = runner ? (): WorkspaceToolScope => storagePath
+    ? initialWorkspaceToolScope(harnessWorkspace())
+    : { mode: 'isolated', reason: '当前窗口不支持本地工作区操作。' } : undefined;
   const conversation = new ChatConversation(runner?.run ?? runDemoPrompt, {
     runtime,
-    toolScope: runner ? initialWorkspaceToolScope(harnessWorkspace()) : undefined,
+    toolScope: readWorkspaceToolPolicy?.(),
     resetRuntimeSession: runner ? () => runner.resetSession() : undefined,
     onTranscriptChanged: (transcript) =>
       store?.save(transcript && { ...transcript, runtimeSession: runner?.resumableSession }),
@@ -53,6 +57,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     : undefined;
   const provider = new ChatViewProvider(assetsRoot, conversation, {
     configureApiKey, configureWorkspaceTools: runner ? configureWorkspaceTools : undefined,
+    readWorkspaceToolPolicy,
   });
   if (runner && storagePath) {
     const review = new TurnReviewActions(storagePath, conversation, () => provider.publishState());
@@ -68,10 +73,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   };
   const diagnosticOutput = vscode.window.createOutputChannel('DSH Code');
   const updateToolScope = () => {
-    if (runner && !conversation.busy) {
-      conversation.setToolScope(initialWorkspaceToolScope(harnessWorkspace()));
-      provider.publishState();
-    }
+    if (!readWorkspaceToolPolicy) return;
+    if (!conversation.busy) conversation.setToolScope(readWorkspaceToolPolicy());
+    provider.publishState();
   };
 
   context.subscriptions.push(

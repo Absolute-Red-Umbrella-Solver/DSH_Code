@@ -1,4 +1,5 @@
 import { ConfigurationTarget, env, UIKind, window, workspace } from 'vscode';
+import type { WorkspaceToolPolicyChange } from '../../shared/protocol/chat.ts';
 import { isLocalWorkspacePath } from '../harness/workspace/workspaceFiles.ts';
 
 const SETTINGS = {
@@ -27,20 +28,19 @@ export function affectsWorkspaceToolSettings(affects: (section: string) => boole
   return Object.keys(SETTINGS).some((key) => affects(`dshCode.${key}`));
 }
 
-/** 权限修改只能由原生界面选择；窗口、会话和配置仍有效才保存。 */
-export async function configureWorkspaceTools(canApply: () => boolean): Promise<void> {
+/** 切换用户级审批设置。开启时使用原生确认，保存前复核窗口、会话和当前值。 */
+export async function configureWorkspaceTools(
+  canApply: () => boolean, change?: WorkspaceToolPolicyChange,
+): Promise<void> {
   const root = trustedLocalRoot();
   if (!root || !canApply()) return;
-  const settings = workspace.getConfiguration('dshCode');
-  const options = (Object.keys(SETTINGS) as ToolSetting[]).map((key) => {
-    const enabled = settings.inspect<boolean>(key)?.globalValue === true;
-    const { label } = SETTINGS[key];
-    return { key, enabled, label: `${enabled ? '关闭' : ENABLE}${label}`, description: enabled ? '已开启' : '已关闭' };
-  });
-  const selected = await window.showQuickPick(options, { title: 'DSH Code: 工具权限', placeHolder: '选择要更改的权限' });
+  const selected = change
+    ? { key: `workspace.${change.tool}` as const, enabled: !change.enabled }
+    : await pickWorkspaceToolSetting();
   if (!selected || !canApply() || trustedLocalRoot() !== root) return;
 
   const { key, enabled } = selected;
+  if (isToolSettingEnabled(key) !== enabled) return;
   if (!enabled) {
     const { label, detail } = SETTINGS[key];
     const choice = await window.showWarningMessage(
@@ -48,14 +48,26 @@ export async function configureWorkspaceTools(canApply: () => boolean): Promise<
     );
     if (choice !== ENABLE) return;
   }
-  if (!canApply() || trustedLocalRoot() !== root) return;
-  const current = workspace.getConfiguration('dshCode');
-  if ((current.inspect<boolean>(key)?.globalValue === true) !== enabled) return;
+  if (!canApply() || trustedLocalRoot() !== root || isToolSettingEnabled(key) !== enabled) return;
   try {
-    await current.update(key, !enabled, ConfigurationTarget.Global);
+    await workspace.getConfiguration('dshCode').update(key, !enabled, ConfigurationTarget.Global);
   } catch {
     void window.showWarningMessage('无法保存 DSH Code 工具权限，请检查 VS Code 用户设置。');
   }
+}
+
+function pickWorkspaceToolSetting() {
+  const settings = workspace.getConfiguration('dshCode');
+  const options = (Object.keys(SETTINGS) as ToolSetting[]).map((key) => {
+    const enabled = settings.inspect<boolean>(key)?.globalValue === true;
+    const { label } = SETTINGS[key];
+    return { key, enabled, label: `${enabled ? '关闭' : ENABLE}${label}`, description: enabled ? '已开启' : '已关闭' };
+  });
+  return window.showQuickPick(options, { title: 'DSH Code: 工具权限', placeHolder: '选择要更改的权限' });
+}
+
+function isToolSettingEnabled(key: ToolSetting): boolean {
+  return workspace.getConfiguration('dshCode').inspect<boolean>(key)?.globalValue === true;
 }
 
 function trustedLocalRoot(): string | undefined {

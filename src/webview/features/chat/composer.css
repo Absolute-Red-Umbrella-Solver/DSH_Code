@@ -352,8 +352,8 @@
 }
 
 @media (max-width: 235px) {
-  /* 三个菜单并排时，文件权限用保留无障碍名称与工具提示的图标。 */
-  .chat-composer__options > .choice-menu:nth-child(3):last-child .choice-menu__value {
+  /* 窄侧栏保留权限图标、无障碍名称和工具提示。 */
+  .choice-menu--compact .choice-menu__value {
     display: none;
   }
 }

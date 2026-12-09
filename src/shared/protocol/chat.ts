@@ -6,7 +6,7 @@
 import type { ChatActivity, ChatActivityUpdate, WorkspaceToolScope } from './toolActivity.ts';
 import type { ChatImageInput, ChatImageLabel } from './chatImages.ts';
 import type { ChatTokenUsage } from './chatUsage.ts';
-import type { ChatToolApproval, ToolApprovalDecision } from './toolApproval.ts';
+import type { ChatToolApproval, ChatToolApprovalResult, ToolApprovalDecision } from './toolApproval.ts';
 import type { ChatToolQuestion, ToolQuestionResponse } from './userQuestion.ts';
 import type { ChatTurnChanges } from './turnChanges.ts';
 export type { ChatActivity, ChatActivityUpdate, WorkspaceToolScope } from './toolActivity.ts';
@@ -101,6 +101,12 @@ export type ChatMessage = {
   readonly turnChanges?: ChatTurnChanges;
 };
 
+/** 操作权限设置仅接受已知工具和明确的目标状态。 */
+export type WorkspaceToolPolicyChange = {
+  readonly tool: 'write' | 'command';
+  readonly enabled: boolean;
+};
+
 /** 聊天视图的完整快照。Webview 重建时可用它恢复渲染。 */
 export type ChatState = {
   readonly runtime: ChatRuntime;
@@ -113,6 +119,8 @@ export type ChatState = {
   readonly stopped?: true;
   /** Harness 本轮实际使用的工具范围。 */
   readonly toolScope?: WorkspaceToolScope;
+  /** 宿主当前的用户级配置和可用范围，供下一轮的审批工具设置使用。 */
+  readonly workspaceToolPolicy?: WorkspaceToolScope;
   readonly attachments: readonly ChatAttachment[];
   readonly permissionMode: PermissionMode;
   readonly modelId: ChatModelId;
@@ -122,8 +130,10 @@ export type ChatState = {
   readonly context: ContextUsage;
   /** 等待本轮文件读取授权时展示，ID 绑定一次确认。 */
   readonly authorization?: { readonly id: string; readonly files: readonly ChatAttachment[] };
-  /** 模型工具的一次性写入审批，与手动引用授权独立。 */
+  /** 模型写入或命令的一次性审批，与手动引用授权独立。 */
   readonly toolApproval?: ChatToolApproval;
+  /** 最近一次审批结算，不进入聊天记录。 */
+  readonly toolApprovalResult?: ChatToolApprovalResult;
   /** 当前轮等待用户回答的澄清，不进入聊天记录。 */
   readonly toolQuestion?: ChatToolQuestion;
   /** 按提交 ID 确认，避免其它状态广播清空未被受理的输入草稿。 */
@@ -144,6 +154,7 @@ export type WebviewToHostMessage =
   | { readonly type: 'openAttachment'; readonly fileId: string }
   | { readonly type: 'prepareEditorContext'; readonly action: EditorContextAction }
   | { readonly type: 'setPermission'; readonly mode: PermissionMode }
+  | ({ readonly type: 'setWorkspaceToolPolicy' } & WorkspaceToolPolicyChange)
   | { readonly type: 'setModel'; readonly modelId: ChatModelId }
   | { readonly type: 'setReasoningEffort'; readonly effort: ReasoningEffort }
   | { readonly type: 'decidePermission'; readonly authorizationId: string; readonly allow: boolean }

@@ -29,6 +29,12 @@ export function readChatRequest(value: unknown): WebviewToHostMessage | undefine
     case 'configureApiKey':
     case 'configureWorkspaceTools':
       return { type: value.type };
+    case 'setWorkspaceToolPolicy':
+      if ('tool' in value && (value.tool === 'write' || value.tool === 'command')
+        && 'enabled' in value && typeof value.enabled === 'boolean') {
+        return { type: 'setWorkspaceToolPolicy', tool: value.tool, enabled: value.enabled };
+      }
+      break;
     case 'submit': {
       if (!('requestId' in value) || !isMessageId(value.requestId)
         || !('prompt' in value) || typeof value.prompt !== 'string'

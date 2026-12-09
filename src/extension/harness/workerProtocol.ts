@@ -1,5 +1,5 @@
 import type { ChatActivity, ChatImageInput, ChatTokenUsage, ReasoningEffort } from '../../shared/protocol/chat.ts';
-import type { ToolApprovalName, ToolApprovalOutcome, ToolApprovalRequest } from '../../shared/protocol/toolApproval.ts';
+import type { ToolApprovalRequest, ToolApprovalResolution, ToolApprovalStatus } from '../../shared/protocol/toolApproval.ts';
 import type { ChatTurnChanges } from '../../shared/protocol/turnChanges.ts';
 import type { ToolQuestion, ToolQuestionOutcome, ToolQuestionResponse } from '../../shared/protocol/userQuestion.ts';
 import type { WorkspaceVersionEntries } from './workspace/workspaceReadVersions.ts';
@@ -25,7 +25,7 @@ export type HarnessWorkerRequest = {
 export type HarnessApprovalDecision = {
   readonly type: 'approvalDecision';
   readonly id: string;
-  readonly outcome: ToolApprovalOutcome;
+  readonly status: ToolApprovalStatus;
 };
 
 export type HarnessQuestionDecision = {
@@ -84,9 +84,4 @@ export type HarnessWorkerMessage =
   | { readonly type: 'approval'; readonly sessionId: string; readonly request: ToolApprovalRequest }
   | { readonly type: 'question'; readonly sessionId: string; readonly question: ToolQuestion }
   | { readonly type: 'questionResolved'; readonly id: string; readonly outcome: ToolQuestionOutcome }
-  | {
-    readonly type: 'approvalResolved';
-    readonly id: string;
-    readonly toolName: ToolApprovalName;
-    readonly outcome: ToolApprovalOutcome;
-  };
+  | ({ readonly type: 'approvalResolved' } & ToolApprovalResolution);

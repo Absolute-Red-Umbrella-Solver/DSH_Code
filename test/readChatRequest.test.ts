@@ -62,12 +62,29 @@ test('密钥设置请求只打开宿主密码框，不接受 Webview 传来的�
   );
 });
 
-test('工具权限请求只打开宿主设置，不接受界面指定的权限或工作区', () => {
+test('原生工具权限入口忽略界面附带的权限或工作区', () => {
   assert.deepEqual(
     readChatRequest({ type: 'configureWorkspaceTools', writeEnabled: true, commandEnabled: true, path: '../unused' }),
     { type: 'configureWorkspaceTools' },
   );
   assert.equal(readChatRequest({ type: 'setWorkspaceToolPermissions', writeEnabled: true }), undefined);
+});
+
+test('输入栏只可申请切换单项工具权限，目标状态必须明确', () => {
+  const change = { type: 'setWorkspaceToolPolicy', tool: 'write', enabled: true };
+  assert.deepEqual(readChatRequest({ ...change, root: '../other', approved: true }), change);
+  assert.deepEqual(
+    readChatRequest({ ...change, tool: 'command', enabled: false }),
+    { ...change, tool: 'command', enabled: false },
+  );
+  for (const payload of [
+    { ...change, tool: 'all' },
+    { ...change, tool: 'workspace.command' },
+    { ...change, enabled: 'true' },
+    { type: change.type, tool: change.tool },
+  ]) {
+    assert.equal(readChatRequest(payload), undefined);
+  }
 });
 
 test('宿主拒收未知请求、非字符串输入和纯空白文本', () => {

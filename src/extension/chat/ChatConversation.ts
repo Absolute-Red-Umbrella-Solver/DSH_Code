@@ -21,7 +21,9 @@ import { addChatTokenUsage } from '../../shared/protocol/chatUsage.ts';
 import { isWorkspaceToolScope, isWriteActivity, readChatActivity, upsertChatActivity } from '../../shared/protocol/toolActivity.ts';
 import type { ChatTurnChanges } from '../../shared/protocol/turnChanges.ts';
 import {
-  readToolApprovalRequest, type ToolApprovalDecision, type ToolApprovalOutcome, type ToolApprovalRequest,
+  isToolApprovalDecision, isToolApprovalStatus, readToolApprovalRequest,
+  type ChatToolApproval, type ChatToolApprovalResult, type ToolApprovalDecision,
+  type ToolApprovalRequest, type ToolApprovalResolution, type ToolApprovalStatus,
 } from '../../shared/protocol/toolApproval.ts';
 import {
   readToolQuestion, readToolQuestionResponse, type ToolQuestion, type ToolQuestionOutcome, type ToolQuestionResponse,
@@ -49,8 +51,8 @@ export type PromptResult = { readonly turnChanges?: ChatTurnChanges } & (
 export type PromptEvents = {
   readonly activity: (activity: ChatActivity) => void;
   readonly scope: (scope: WorkspaceToolScope) => void;
-  readonly approval?: (request: ToolApprovalRequest, decide: (outcome: ToolApprovalOutcome) => void) => void;
-  readonly approvalClosed?: (id: string) => void;
+  readonly approval?: (request: ToolApprovalRequest, decide: (status: ToolApprovalStatus) => void, eligible?: boolean) => void;
+  readonly approvalClosed?: (resolution: ToolApprovalResolution) => void;
   readonly question?: (question: ToolQuestion, respond: (response: ToolQuestionResponse) => void) => void;
   readonly questionClosed?: (id: string, outcome: ToolQuestionOutcome) => void;
 };
@@ -85,6 +87,11 @@ type Turn = FailedTurn & {
 };
 type PublishState = () => void;
 type Submission = NonNullable<ChatState['submission']>;
+type PendingToolApproval = {
+  readonly approval: ChatToolApproval;
+  readonly decide: (status: ToolApprovalStatus) => void;
+  proposed?: ToolApprovalStatus;
+};
 type ConversationOptions = {
   runtime?: ChatRuntime;
   toolScope?: WorkspaceToolScope;
@@ -122,7 +129,7 @@ export class ChatConversation {
   private readonly receipts = new Map<string, Submission>();
   private activeTurn: Turn | undefined;
   private workspaceMaintenance = false;
-  private pendingToolApproval?: { readonly id: string; readonly decide: (outcome: ToolApprovalOutcome) => void };
+  private pendingToolApproval?: PendingToolApproval;
   private pendingToolQuestion?: { readonly id: string; readonly respond: (response: ToolQuestionResponse) => void };
   private readonly runPrompt: RunPrompt;
   private readonly resetRuntimeSession?: () => void;
@@ -279,7 +286,6 @@ export class ChatConversation {
   cancel(requestId: string, publish: PublishState): void {
     const turn = this.activeTurn;
     if (!turn || turn.requestId !== requestId || this.state.status !== 'running' || this.state.stopping) return;
-    this.pendingToolApproval = undefined;
     this.pendingToolQuestion = undefined;
     this.update({ stopping: true, toolApproval: undefined, toolQuestion: undefined });
     this.settleActivities(turn, 'cancelled', false);
@@ -348,6 +354,7 @@ export class ChatConversation {
     };
     const previousFailure = this.failedTurn;
     this.failedTurn = undefined;
+    this.update({ toolApprovalResult: undefined });
     const { runtime, modelId, permissionMode } = this.state;
     if (turn.images?.length && !supportsChatImages(runtime, modelId)) {
       this.rejectTurn(turn, '当前模型不支持图片。请选择支持图片的模型，或移除图片后发送。', publish,
@@ -395,40 +402,56 @@ export class ChatConversation {
     await this.runTurn(turn, publish);
   }
 
-  /** 仅处理正在执行的审批标识。过期的允许按拒绝转发。 */
+  /** 仅提交当前审批的一次决定，等待工作进程返回实际结算。 */
   decideToolApproval(approvalId: string, decision: ToolApprovalDecision, publish: PublishState): void {
     const pending = this.pendingToolApproval;
     const approval = this.state.toolApproval;
-    if (!pending || pending.id !== approvalId || approval?.id !== approvalId
-      || this.state.stopping || this.activeTurn?.requestId !== approval.requestId) return;
-    this.pendingToolApproval = undefined;
-    this.update({ toolApproval: undefined });
-    pending.decide(decision === 'allow' && Date.now() < approval.expiresAt ? 'allowed-once' : 'rejected');
-    publish();
+    if (!pending || pending.proposed || pending.approval.id !== approvalId || approval?.id !== approvalId
+      || !isToolApprovalDecision(decision) || this.state.stopping || this.activeTurn?.requestId !== approval.requestId) return;
+
+    const status = Date.now() >= approval.expiresAt ? 'expired' : decision === 'allow' ? 'approved' : 'rejected';
+    pending.proposed = status;
+    this.update({ toolApproval: { ...approval, submitted: true } });
+    pending.decide(status);
+    if (this.pendingToolApproval === pending) publish();
   }
 
   private receiveToolApproval(
-    turn: Turn, value: ToolApprovalRequest, decide: (outcome: ToolApprovalOutcome) => void, publish: PublishState,
+    turn: Turn, value: ToolApprovalRequest, decide: PendingToolApproval['decide'], publish: PublishState, eligible: boolean,
   ): void {
     const { status, toolScope, stopping, runtime } = this.state;
-    const approval = readToolApprovalRequest(value);
     if (this.activeTurn !== turn || turn.controller.signal.aborted || stopping) {
       decide('cancelled');
-    } else if (!approval || approval.expiresAt <= Date.now() || this.pendingToolApproval || this.pendingToolQuestion || status !== 'running'
-      || runtime !== 'harness' || toolScope?.mode !== 'workspace'
-      || !(approval.toolName === 'run_command' ? toolScope.commandEnabled : toolScope.writeEnabled)) {
-      decide('rejected');
-    } else {
-      this.pendingToolApproval = { id: approval.id, decide };
-      this.update({ toolApproval: { ...approval, requestId: turn.requestId } });
-      publish();
+      return;
     }
+    const request = readToolApprovalRequest(value);
+    if (!request || this.pendingToolApproval || this.pendingToolQuestion || status !== 'running' || runtime !== 'harness') {
+      decide('rejected');
+      return;
+    }
+
+    const approval = { ...request, requestId: turn.requestId };
+    const pending: PendingToolApproval = { approval, decide };
+    this.pendingToolApproval = pending;
+    const enabled = eligible && toolScope?.mode === 'workspace'
+      && (approval.toolName === 'run_command' ? toolScope.commandEnabled : toolScope.writeEnabled);
+    if (request.expiresAt <= Date.now() || !enabled) {
+      pending.proposed = request.expiresAt <= Date.now() ? 'expired' : 'blocked';
+      // 校验失败的请求直接结算，不把命令正文或确认按钮交给界面。
+      decide(pending.proposed);
+      return;
+    }
+    this.update({ toolApproval: approval, toolApprovalResult: undefined });
+    publish();
   }
 
-  private closeToolApproval(turn: Turn, id: string, publish: PublishState): void {
-    if (this.activeTurn !== turn || this.pendingToolApproval?.id !== id) return;
+  private closeToolApproval(turn: Turn, resolution: ToolApprovalResolution, publish: PublishState): void {
+    const pending = this.pendingToolApproval;
+    const { id, toolName, status } = resolution;
+    if (this.activeTurn !== turn || pending?.approval.id !== id || pending.approval.toolName !== toolName
+      || !isToolApprovalStatus(status) || (status === 'approved' && pending.proposed !== 'approved')) return;
     this.pendingToolApproval = undefined;
-    this.update({ toolApproval: undefined });
+    this.update({ toolApproval: undefined, toolApprovalResult: approvalResult(pending.approval, status) });
     publish();
   }
 
@@ -537,8 +560,8 @@ export class ChatConversation {
         this.setToolScope(scope);
         publish();
       },
-      approval: (request, decide) => this.receiveToolApproval(turn, request, decide, publish),
-      approvalClosed: (id) => this.closeToolApproval(turn, id, publish),
+      approval: (request, decide, eligible = true) => this.receiveToolApproval(turn, request, decide, publish, eligible),
+      approvalClosed: (resolution) => this.closeToolApproval(turn, resolution, publish),
       question: (question, respond) => this.receiveToolQuestion(turn, question, respond, publish),
       questionClosed: (id, outcome) => this.closeToolQuestion(turn, id, outcome, publish),
     });
@@ -695,12 +718,13 @@ export class ChatConversation {
     this.activeTurn = undefined;
     const pending = this.pendingToolApproval;
     this.pendingToolApproval = undefined;
-    pending?.decide('cancelled');
+    if (pending && !pending.proposed) pending.decide('cancelled');
     const question = this.pendingToolQuestion;
     this.pendingToolQuestion = undefined;
     question?.respond({ cancelled: true });
     this.update({
       authorization: undefined, toolApproval: undefined, toolQuestion: undefined, activeRequestId: undefined, stopping: undefined,
+      ...(pending && { toolApprovalResult: approvalResult(pending.approval, 'cancelled') }),
       ...(accepted && { submission: accepted }),
       ...patch,
     });
@@ -751,6 +775,12 @@ export class ChatConversation {
       this.onTranscriptChanged?.(this.toPersisted());
     }
   }
+}
+
+function approvalResult(
+  { id, requestId, toolName }: ChatToolApproval, status: ToolApprovalStatus,
+): ChatToolApprovalResult {
+  return { id, requestId, toolName, status };
 }
 
 /** 文件读取函数仅留在宿主，状态和历史只带显示标签。 */

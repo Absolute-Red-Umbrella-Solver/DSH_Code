@@ -1,4 +1,4 @@
-import { useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent } from "react";
+import { useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent, type RefObject } from "react";
 import { ArrowUp, CircleAlert, LoaderCircle, Paperclip, RotateCcw, Shield, Square } from "lucide-react";
 import {
   HARNESS_CHAT_MODELS,
@@ -9,6 +9,7 @@ import {
 import { ChatAttachmentList } from "./ChatAttachmentList.tsx";
 import { ChatImageDraftList, ChatImagePicker } from "./ChatImages.tsx";
 import { ChatModelControls } from "./ChatModelControls.tsx";
+import { ChatOperationApproval } from "./ChatOperationApproval.tsx";
 import { ChoiceMenu, type MenuOption } from "./ChoiceMenu.tsx";
 import { ContextUsageMeter } from "./ContextUsageMeter.tsx";
 import type { useChat } from "./useChat.ts";
@@ -28,13 +29,15 @@ const MODEL_FILE_PERMISSIONS: Record<PermissionMode, string> = {
 
 interface ChatComposerProps {
   readonly chat: ReturnType<typeof useChat>;
+  readonly approvalTriggerRef: RefObject<HTMLButtonElement | null>;
+  readonly showToolApproval: () => void;
 }
 
 /**
  * 渲染输入、文件引用、上下文用量和提交设置，具体状态由聊天控制器提供。
  * @param props 当前的聊天状态与可用操作。
  */
-export function ChatComposer({ chat }: ChatComposerProps) {
+export function ChatComposer({ chat, approvalTriggerRef, showToolApproval }: ChatComposerProps) {
   const composing = useRef(false);
   const [draggingImages, setDraggingImages] = useState(false);
   const runtime = chat.runtime;
@@ -181,6 +184,7 @@ export function ChatComposer({ chat }: ChatComposerProps) {
             <ChatModelControls chat={chat} />
             <ChoiceMenu
               align="right"
+              compact
               disabled={!chat.canConfigure}
               icon={Shield}
               label="引用权限"
@@ -188,6 +192,16 @@ export function ChatComposer({ chat }: ChatComposerProps) {
               options={permissionOptions}
               value={chat.permissionMode}
             />
+            {runtime === "harness" && (
+              <ChatOperationApproval
+                canConfigure={chat.canConfigure}
+                pending={Boolean(chat.toolApproval)}
+                policy={chat.workspaceToolPolicy}
+                setPolicy={chat.setWorkspaceToolPolicy}
+                showApproval={showToolApproval}
+                triggerRef={approvalTriggerRef}
+              />
+            )}
           </div>
           <button
             aria-keyshortcuts={chat.canStop ? "Escape" : undefined}
