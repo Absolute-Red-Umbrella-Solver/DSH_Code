@@ -2,9 +2,17 @@
   "name": "dsh-code",
   "displayName": "DSH Code",
   "description": "通过 DeepSeek Harness SDK 提供对话的 VS Code 辅助侧栏。",
-  "version": "0.1.0",
-  "private": true,
-  "publisher": "dsh-code-dev",
+  "version": "0.1.5",
+  "publisher": "AbsoluteRedUmbrellaSolver",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://forgejo.himscp.top/Cheng/DSH-Code.git"
+  },
+  "bugs": {
+    "url": "https://forgejo.himscp.top/Cheng/DSH-Code/issues"
+  },
+  "icon": "resources/icon.png",
   "type": "module",
   "main": "./dist/extension.cjs",
   "packageManager": "pnpm@12.14.0",
@@ -27,7 +35,7 @@
     "test": "node --test",
     "test:harness": "node scripts/smokeHarness.mjs",
     "vscode:prepublish": "node build.mjs && node scripts/writeThirdPartyNotices.mjs",
-    "package:vsix": "vsce package --no-dependencies --no-rewrite-relative-links --allow-missing-repository --skip-license --out dist/"
+    "package:vsix": "vsce package --no-dependencies --no-rewrite-relative-links --target win32-x64 --out dist/"
   },
   "contributes": {
     "commands": [
@@ -38,6 +46,10 @@
       {
         "command": "dshCode.runDiagnostics",
         "title": "DSH Code: 运行诊断"
+      },
+      {
+        "command": "dshCode.setupRuntime",
+        "title": "DSH Code: 配置运行环境（Node.js 与 Harness CLI）"
       },
       {
         "command": "dshCode.configureWorkspaceTools",
@@ -140,7 +152,7 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "与扩展 SDK 同版本的 @deepseek-ai/dsh/lib/bin.js 绝对路径。留空时使用 DSH_CODE_CLI_ENTRY 或项目依赖。"
+          "description": "@deepseek-ai/dsh/lib/bin.js 绝对路径。CLI 至少为 0.2.2-rc.5，Node.js 还需满足该 CLI 的 engines.node。留空时使用 DSH_CODE_CLI_ENTRY 或项目依赖。"
         },
         "dshCode.workspace.write": {
           "type": "boolean",
@@ -179,12 +191,14 @@
     "@deepseek-ai/dsh-sdk-client": "0.2.2-rc.5",
     "lucide-react": "^1.77.0",
     "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "react-dom": "^19.2.0",
+    "semver": "7.8.6"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
+    "@types/semver": "7.8.0",
     "@types/vscode": "1.100.0",
     "@vscode/vsce": "4.1.1",
     "esbuild": "^0.28.2",

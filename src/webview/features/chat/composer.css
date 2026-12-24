@@ -2,7 +2,7 @@
 .chat-composer {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 3px;
   min-width: 0;
 }
 
@@ -59,6 +59,7 @@
   justify-content: space-between;
   gap: 6px;
   min-height: 23px;
+  padding-right: 3px;
 }
 
 .chat .chat-composer__attach {
@@ -170,7 +171,7 @@
 
 .chat-composer__input {
   min-width: 0;
-  border: 1px solid var(--vscode-input-border, var(--dsh-border));
+  border: 1px solid var(--dsh-divider, var(--vscode-input-border, var(--dsh-border)));
   border-radius: 8px;
   background: var(--dsh-surface);
   color: var(--vscode-input-foreground, var(--dsh-fg));
@@ -183,8 +184,8 @@
 .chat .chat-composer__prompt {
   display: block;
   width: 100%;
-  height: 66px;
-  padding: 8px 9px 0;
+  height: 52px;
+  padding: 9px 9px 0;
   resize: none;
   border: 0;
   outline: 0;
@@ -197,13 +198,17 @@
   color: var(--vscode-input-placeholderForeground, var(--dsh-muted));
 }
 
+body.vscode-dark .chat-composer__prompt::placeholder {
+  color: var(--dsh-muted);
+}
+
 .chat-composer__controls {
   position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  padding: 5px;
+  padding: 4px 6px 6px 4px;
 }
 
 .chat-composer__options {
@@ -231,10 +236,16 @@
   background: var(--dsh-select-hover);
 }
 
+body.vscode-dark .chat-composer__send:disabled {
+  background: #1d5684;
+  color: #d6e8f8;
+  opacity: 1;
+}
+
 .choice-menu {
   display: flex;
   flex: 0 1 auto;
-  min-width: 0;
+  min-width: 24px;
 }
 
 .chat .choice-menu__trigger {
@@ -247,7 +258,7 @@
   border: 1px solid transparent;
   border-radius: 5px;
   background: transparent;
-  color: var(--dsh-muted);
+  color: var(--dsh-control, var(--dsh-muted));
   font-size: 11px;
 }
 
@@ -333,7 +344,27 @@
   opacity: 0.8;
 }
 
-@media (max-width: 360px) {
+@media (min-width: 461px) {
+  .chat-composer__options {
+    gap: 0;
+  }
+
+  .chat-composer__options > * + *::before {
+    flex: none;
+    align-self: center;
+    height: 14px;
+    margin-inline: 4px;
+    border-left: 1px solid color-mix(in srgb, var(--dsh-muted) 14%, transparent);
+    content: "";
+  }
+
+  .chat .choice-menu__trigger {
+    gap: 3px;
+    font-size: 11.5px;
+  }
+}
+
+@media (max-width: 460px) {
   .choice-menu__full-value {
     display: none;
   }
@@ -341,11 +372,14 @@
   .choice-menu__short-value {
     display: inline;
   }
+
   .chat .choice-menu__trigger {
     gap: 2px;
     padding-inline: 2px;
   }
+}
 
+@media (max-width: 360px) {
   .choice-menu__chevron {
     display: none;
   }
@@ -353,6 +387,11 @@
 
 @media (max-width: 235px) {
   /* 窄侧栏保留权限图标、无障碍名称和工具提示。 */
+  .choice-menu--compact {
+    flex: none;
+    min-width: 0;
+  }
+
   .choice-menu--compact .choice-menu__value {
     display: none;
   }
@@ -365,6 +404,14 @@
 }
 
 @media (max-width: 190px) {
+  .chat-composer__context-row {
+    padding-right: 0;
+  }
+
+  .chat-composer__controls {
+    padding-inline: 3px;
+  }
+
   .chat .choice-menu__trigger {
     gap: 1px;
     padding-inline: 1px;
@@ -380,7 +427,8 @@
 
 @media (max-height: 390px) {
   .chat .chat-composer__prompt {
-    height: 49px;
+    height: 41px;
+    padding-top: 6px;
   }
 
   .chat-composer__files {

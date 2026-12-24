@@ -2,9 +2,58 @@
 
 DSH Code 是 VS Code 右侧的会话扩展，使用 TypeScript 扩展宿主和 React Webview。默认由官方 DeepSeek Harness SDK 驱动会话，支持工作区只读工具及活动时间线、逐次审批的文件写入和前台命令、Markdown 回复、图片输入、停止生成、经授权的编辑器和文件引用、模型与推理档位切换，以及重载后的会话恢复。也可显式选择本地演示。
 
-SDK 使用标准输入输出与它启动的同版本 Harness CLI 通信。扩展不安装 DSH 原生插件，也不连接用户已正常启动的 `dsh web`、使用其令牌或共享原有 Web 会话。SDK 支持的连接方式见[官方 SDK 使用文档](https://unpkg.com/@deepseek-ai/dsh-sdk-client@0.2.2-rc.5/README.zh.md#use-this-package)。
+SDK 使用标准输入输出与它启动的 Harness CLI 通信。扩展不安装 DSH 原生插件，也不连接用户已正常启动的 `dsh web`、使用其令牌或共享原有 Web 会话。SDK 支持的连接方式见[官方 SDK 使用文档](https://unpkg.com/@deepseek-ai/dsh-sdk-client@0.2.2-rc.5/README.zh.md#use-this-package)。
 
-## 在 VS Code 中运行
+## 安装与使用（Windows 内测）
+
+当前为面向 Windows 的内测版本，仅支持本地桌面版 VS Code，不支持 Remote 与 Web。使用前需要：
+
+- Windows 10/11 x64，VS Code 1.147 或更新版本；
+- 本机已安装 Node.js 24.22.3（从准备启动 VS Code 的同一终端执行 `node --version` 确认）；
+- Harness CLI `@deepseek-ai/dsh@0.2.2-rc.5`，或已验证的 `0.3.0-rc.4`（后者要求 Node 24.22.3 或 26.13.1 以上）；
+- 自备 DeepSeek API Key（使用 DeepSeek 官方服务 也可用中转，按量计费）。
+
+### 安装扩展
+
+发布者：**Absolute Red Umbrella Solver**。从 `0.1.5` 起，publisher ID 为 `AbsoluteRedUmbrellaSolver`，扩展 ID 为 `AbsoluteRedUmbrellaSolver.dsh-code`。旧 publisher 的扩展不会自动升级，请先禁用旧包或使用独立的 VS Code 配置测试。旧会话和 API Key 不会自动迁移。
+
+拿到 `dsh-code-win32-x64-0.1.5.vsix` 后，在 VS Code 左侧扩展面板右上角 `…` 选择 **从 VSIX 安装…**，或在终端执行：
+
+```powershell
+code --install-extension dsh-code-win32-x64-0.1.5.vsix
+```
+
+### 配置 Node.js 与 Harness CLI
+
+扩展不捆绑 Node.js 与 CLI。内测建议使用 Node.js `24.22.3`。若已有 CLI `0.2.2-rc.5` 或 `0.3.0-rc.4`，只需执行 `npm root -g` 查看全局包目录，无需覆盖安装。尚未安装时执行：
+
+```powershell
+npm install -g @deepseek-ai/dsh@0.2.2-rc.5
+npm root -g
+```
+
+把第二步的输出目录拼成 `<npm root -g>\@deepseek-ai\dsh\lib\bin.js`，填入 VS Code **用户设置**的 `dshCode.harness.cliEntry`。如果 `node` 不在 `PATH` 中，再把 `node.exe` 的完整路径填入 `dshCode.harness.nodeExecutable`。安装后可在命令面板运行 **DSH Code: 配置运行环境（Node.js 与 Harness CLI）**，它会检查缺项、允许一键复制安装命令并打开设置。
+
+```jsonc
+// settings.json（用户设置）
+{
+  "dshCode.harness.cliEntry": "C:\\Users\\<你的用户名>\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js"
+}
+```
+
+### 首次对话
+
+打开一个文件夹并信任工作区，点击活动栏中的 **DSH Code**，点击侧栏顶部的钥匙图标填写自己的 DeepSeek API Key，然后发送消息。Node 或 CLI 未配置时，Harness 请求会报告配置错误，不会自动回退到模拟模型回复；图片也需要可用的 Harness CLI。需要离线演示时，在用户设置中把 `dshCode.runtime` 显式设为 `demo` 并重载窗口。可运行 **DSH Code: 运行诊断** 查看原因。文件写入与命令执行默认关闭，开启后每次操作仍需逐次审批。
+
+### 版本与更新
+
+环境检查和每轮发送都会校验 CLI 最低版本 `0.2.2-rc.5`、独立 Node.js 最低版本 `24.9.0` 及 CLI 声明的 `engines.node`。例如 CLI `0.3.0-rc.4` 要求 `^24.22.3 || >=26.13.1`，不支持 Node.js 25。若版本不匹配，请在用户设置中指定兼容的 `node.exe` 或 CLI，重新检查后再发送。检查通过仅表示本机路径和版本满足要求，不验证模型连接或新版 CLI 的协议兼容性。
+
+### 费用与隐私
+
+扩展本身不收费、不代管额度：模型调用使用你自备的 API Key 直连 DeepSeek 官方服务，费用由你与 DeepSeek 结算。Key 保存在 VS Code 安全存储中；对话内容、引用的代码与工具结果会发送给模型服务；本扩展不收集遥测。详见 [PRIVACY.md](PRIVACY.md)。
+
+## 在 VS Code 中运行（从源码开发）
 
 从源码开发需要本地桌面版 VS Code 1.147 或更新的 1.x、独立 Node.js 24.9 或以上、pnpm 12.14，以及有模型访问权限的 DeepSeek API Key。在项目目录执行：
 
@@ -15,6 +64,8 @@ code .
 ```
 
 按 `F5` 启动扩展开发宿主。显示辅助侧栏并选择 **DSH Code**，也可从命令面板运行 `dshCode.chat.focus`。SDK 在首次发送时启动。入队前出错会保留草稿。无需 API Key 的演示可在 VS Code 用户设置中将 `dshCode.runtime` 设为 `demo`，然后重载窗口。
+
+空白会话中，鲸鱼会浮动并间歇跃出水面。点击鲸鱼，或聚焦后按 `Enter` / 空格，可立即重播，不发送聊天请求。系统或 VS Code 开启减少动态效果时停止循环。浅色和高对比度面板沿用 VS Code 主题色。
 
 ### 保存和替换 API Key
 
@@ -27,9 +78,9 @@ code .
 | 用途 | VS Code 用户设置 | 环境变量 | 未配置时 |
 | --- | --- | --- | --- |
 | 独立 Node.js | `dshCode.harness.nodeExecutable` | `DSH_CODE_NODE_EXECUTABLE` | 在 `PATH` 的绝对目录中找 Node |
-| 匹配的 CLI 入口 | `dshCode.harness.cliEntry` | `DSH_CODE_CLI_ENTRY` | 从扩展项目依赖中解析 SDK 自带的 CLI |
+| Harness CLI 入口（≥ `0.2.2-rc.5`） | `dshCode.harness.cliEntry` | `DSH_CODE_CLI_ENTRY` | 从扩展项目依赖中解析 SDK 自带的 CLI |
 
-路径设置仅接受本机绝对路径，用户设置优先于环境变量。`pnpm package:vsix` 生成的包包含 SDK 工作进程，但不捆绑 CLI。安装 VSIX 后通常需要手动将 CLI 入口指向已安装的 `@deepseek-ai/dsh` 包内的 `lib/bin.js`。本版要求 `0.2.2-rc.5`，兼容版本跟随 `package.json` 中固定的 SDK 依赖，不自动调用全局 `dsh` 或下载 CLI。
+路径设置仅接受本机绝对路径，用户设置优先于环境变量。`pnpm package:vsix` 生成的 `win32-x64` 包包含 SDK 工作进程，但不捆绑 Node.js 或 CLI。VSIX 安装后需要自行准备 Node.js 与已验证版本的 `@deepseek-ai/dsh`，把 `lib/bin.js` 的路径填入 `dshCode.harness.cliEntry`；`node` 不在 `PATH` 时再填 `dshCode.harness.nodeExecutable`。扩展不自动调用全局 `dsh` 命令、也不下载 CLI。缺少可用 Node 或 CLI 时 Harness 请求会报告错误；本地演示须显式启用 `dshCode.runtime = demo`。
 
 在已安装项目依赖的目录中，可取出匹配的 CLI 路径供 VSIX 使用：
 
@@ -70,13 +121,13 @@ $env:DSH_CODE_CLI_ENTRY = node -e "const fromSdk = require('node:module').create
 - `read` 返回带行号的 UTF-8 文本，单文件最多 1 MiB，每次最多 200 行和 16 KiB 输出。`glob` 匹配相对路径，`grep` 区分大小写按字面搜索。三个工具仅访问首根内的普通文件，跳过链接、版本控制目录、`node_modules` 和常见凭据文件。
 - 带目录的 `glob` 和 `grep` 文件筛选会提前跳过无关子目录。引用正文随授权后的提示提供给模型。活动卡片会标明搜索超时，并提示缩小目录或匹配范围。
 - 工具活动按调用顺序显示在对应提问后。展开卡片可查看文件名、状态、耗时及失败原因。停止时正在运行的卡片标为已取消，结束状态及摘要随聊天记录保存。
-- 受限模式或工具补丁加载失败时，侧栏提示原因并使用无工作区工具的隔离会话。CLI 版本不匹配时，使用可用的匹配 CLI 进入隔离会话。缺少可用的匹配 CLI 时，文字请求使用带标记的本地演示，图片请求提示配置匹配的 CLI。升级后首次续用旧隔离会话时，侧栏保留已有消息并标记上下文重置。[变更记录](CHANGELOG.md)
+- 受限模式或工具补丁加载失败时，侧栏提示原因并使用无工作区工具的隔离会话。CLI 版本不匹配时，使用可用的匹配 CLI 进入隔离会话；缺少可用的 CLI 或 Node 时，Harness 请求显示配置错误，不伪装成模型回复。升级后首次续用旧隔离会话时，侧栏保留已有消息并标记上下文重置。[变更记录](CHANGELOG.md)
 
 ### 操作权限审批
 
 - 在输入框底部打开「操作审批」，分别设置文件写入和命令执行。开启时需要在 VS Code 原生对话框中确认。侧栏顶部设置按钮与命令面板的 **DSH Code: 配置工作区工具** 也可调整这两项设置。
 - 文件写入（`dshCode.workspace.write`）和命令执行（`dshCode.workspace.command`）默认均关闭。设置从下一轮生效，工具以受信任的本地首个工作区文件夹为起点。受限模式在菜单中显示不可用原因。
-- 模型提出申请后，在审批详情中选择「允许一次」或「拒绝」。输入区显示待审批或宿主确认的结果。点击待审批入口可定位到详情。手动引用文件的读取权限独立生效。见[操作权限审批机制](docs/操作权限审批机制.md)。
+- 模型提出申请后，在审批详情中选择「允许一次」或「拒绝」。输入区显示待审批或宿主确认的结果。点击待审批入口可定位到详情。手动引用文件的读取权限独立生效。
 
 ### 修改代码与审阅
 
@@ -105,7 +156,7 @@ $env:DSH_CODE_CLI_ENTRY = node -e "const fromSdk = require('node:module').create
 
 启动失败时可从命令面板运行 **DSH Code: 运行诊断**。`DSH Code` 输出频道显示 Node 和 CLI 版本、会话及进程 `cwd`、实际启动补丁和最近 200 行脱敏后的 worker stderr。当前扩展运行中的审批记录显示工具名、结果和时间。
 
-Windows 下已通过扩展使用的工作进程完成一次官方 Flash 模型调用，取得真实回复和用量。VS Code 侧栏的真模型操作、Pro 模型和远端 CI 验收状态见 [M3 验收记录](docs/M3验收记录.md)。
+此前在 Windows 下通过扩展工作进程完成过一次官方 Flash 模型调用，取得真实回复和用量；这不代表当前 VSIX 已完成侧栏端到端验收。真模型操作、Pro 模型和远端 CI 状态以维护者验收记录为准，该内部记录不随 VSIX 分发。
 
 ## 目录和职责
 
@@ -124,4 +175,4 @@ Windows 下已通过扩展使用的工作进程完成一次官方 Flash 模型�
 
 - 函数完成一项明确任务，文件集中承载一类职责。只有存在真实复用场景时才提取公共模块。
 - 以中文注释说明职责、参数和返回值，重点记录接口边界、设计原因和容易遗漏的限制。
-- 阶段目标和验收状态变更时更新[项目计划](docs/项目计划.md)。将验证证据和可执行的后续任务同步到[项目记忆与交接](docs/项目记忆与交接.md)。
+- 阶段目标、验收状态和维护交接记录仅供内部使用，不随源码或安装包分发。

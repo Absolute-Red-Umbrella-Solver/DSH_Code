@@ -42,6 +42,8 @@ const bundles = await Promise.all([
     format: 'iife',
     target: 'es2022',
     jsx: 'automatic',
+    // Webview 的图片策略只允许 data:，将本地 PNG 内联到引用它的资源中。
+    loader: { '.png': 'dataurl' },
     define: { 'process.env.NODE_ENV': '"production"' },
     sourcemap: true,
     metafile: true,

@@ -1,7 +1,32 @@
 # DSH Code 变更记录
 
-## 未发布
+## 0.1.5 - 2026-12-24
 
+- publisher ID 采用大驼峰 `AbsoluteRedUmbrellaSolver`，扩展 ID 为 `AbsoluteRedUmbrellaSolver.dsh-code`。显示名称为 Absolute Red Umbrella Solver。
+
+## 0.1.4 - 2026-12-24
+
+- publisher ID 调整为小驼峰 `absoluteRedUmbrellaSolver`，扩展 ID 为 `absoluteRedUmbrellaSolver.dsh-code`。显示名称仍为 Absolute Red Umbrella Solver。
+- publisher 变化会产生新的扩展 ID，不会覆盖或自动迁移旧安装；测试时请禁用旧扩展或使用隔离 profile。
+
+## 0.1.3 - 2026-12-24
+
+- 发布者改为 Absolute Red Umbrella Solver，扩展 ID 改为 `AbsoluteRedUmbrellaSolver.dsh-code`。安装前请先禁用旧 ID `dsh-code-dev.dsh-code`，避免两份扩展同时启用。
+
+## 0.1.2 - 2026-12-24
+
+- 环境检查和发送前均校验实际 CLI 的 `engines.node`，诊断显示独立 Node.js 与 CLI 的实际版本。
+- 修正 CLI 路径或版本错误时自动生成演示回复的问题。未能启动时保留草稿和已有会话；仅显式选择 `demo` 才使用本地演示。
+
+## 0.1.1 - 2026-12-24
+
+- Windows 内测包版本递增至 `0.1.1`；VSIX 不再包含内部项目计划、交接与验收记录。
+- 内测说明固定 Node.js 24.22.3 与已验证的 Harness CLI 版本组合，明确诊断反馈中的本机路径需要脱敏。
+
+- 面向 Windows 内测发布：补齐 MIT 许可证、扩展图标、仓库字段，`package:vsix` 改为产出 `win32-x64` 包。
+- 新增 **DSH Code: 配置运行环境（Node.js 与 Harness CLI）** 命令与激活时的一次性提示，引导自备 Node.js 和 Harness CLI，并提供复制安装命令和打开设置入口。
+- Harness CLI 最低版本为 `0.2.2-rc.5`；已在 Node.js 24.22.3 + CLI `0.3.0-rc.4` 下通过 SDK 合成模型回环。
+- 新增隐私说明 `PRIVACY.md`：自备 API Key 直连官方服务、不收费、不收集遥测。
 - 受信任的本地工作区启用只读文件工具。会话改用首个工作区文件夹作为 `cwd`，因此旧隔离会话升级后的首次工作区请求会重新建立模型上下文。侧栏保留旧消息并标记上下文已重置。
 - 工具活动按提问展示，支持展开查看文件和状态，停止后标记已取消。
 - 修复文件引用后按完整路径查找仍扫描无关目录的超时。搜索卡片会提示缩小目录或模式。

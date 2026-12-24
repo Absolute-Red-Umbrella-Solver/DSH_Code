@@ -1,5 +1,43 @@
-/dist/
-/node_modules/
-*.vsix
+# Internal documents and local recovery data
+/docs/
+/.dsh-acl-recovery/
+/.workbuddy/
 
-/.workbuddy/*
+# Dependencies and build output
+node_modules/
+.pnpm-store/
+/dist/
+*.vsix
+*.tgz
+*.tsbuildinfo
+
+# Test output and logs
+/coverage/
+.nyc_output/
+.vscode-test/
+.vscode-test-web/
+*.log
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.template
+.envrc
+.npmrc
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Keep shared VS Code launch and project configuration
+/.vscode/*
+!/.vscode/launch.json
+!/.vscode/tasks.json
+!/.vscode/extensions.json
+/.idea/
+*.code-workspace
+.DS_Store
+Thumbs.db
+Desktop.ini

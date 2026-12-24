@@ -2,10 +2,9 @@ import { createHash } from 'node:crypto';
 import type { ContextUsage } from '../../shared/protocol/chat.ts';
 import type { ToolApprovalName } from '../../shared/protocol/toolApproval.ts';
 import type { PromptEvents, PromptInput, RunPrompt } from '../chat/ChatConversation.ts';
-import { runDemoPrompt } from '../chat/runDemoPrompt.ts';
 import type { StoredChatSession } from '../chat/sessionStore.ts';
 import type { HarnessDiagnostics } from './harnessDiagnostics.ts';
-import { HarnessCliMismatchError, isolateHarnessLaunch, type HarnessLaunch } from './readHarnessLaunch.ts';
+import { isolateHarnessLaunch, type HarnessLaunch } from './readHarnessLaunch.ts';
 import { runHarnessWorker } from './runHarnessWorker.ts';
 import type { HarnessWorkerReply } from './workerProtocol.ts';
 import { workspaceVersionKey, type WorkspaceVersionCache } from './workspace/workspaceReadVersions.ts';
@@ -96,17 +95,6 @@ export class HarnessConversationRunner {
       preparation = await this.prepareTurn(signal);
     } catch (error) {
       if (signal.aborted) return CANCELLED_TURN;
-      if (error instanceof HarnessCliMismatchError) {
-        if (this.sessionId) {
-          this.resetSession();
-          resetUsage(true);
-        }
-        events?.scope({ mode: 'isolated', reason: `${error.message} 当前轮次使用本地演示。` });
-        if (input.images?.length) {
-          return { ok: false, error: '当前只可使用本地演示。请配置匹配的 Harness CLI 后发送图片。' };
-        }
-        return runDemoPrompt(input, accept, resetUsage, signal);
-      }
       return { ok: false, error: error instanceof Error ? error.message : '无法准备 Harness SDK。' };
     }
     if (!preparation || signal.aborted) return CANCELLED_TURN;

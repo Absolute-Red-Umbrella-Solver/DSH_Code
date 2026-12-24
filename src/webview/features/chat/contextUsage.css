@@ -44,7 +44,8 @@
   right: 0;
   bottom: calc(100% + 6px);
   width: min(240px, calc(100vw - 22px));
-  max-height: min(250px, 56vh);
+  /* 矮窗口还需为输入区、模型提示和当前用量摘要留出空间。 */
+  max-height: min(250px, 56vh, max(64px, calc(100vh - 150px - 100%)));
   padding: 7px 9px;
   overflow: auto;
   border: 1px solid var(--vscode-menu-border, var(--dsh-border));

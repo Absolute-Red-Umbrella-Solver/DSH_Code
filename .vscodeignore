@@ -3,10 +3,10 @@
 !package.json
 !README.md
 !CHANGELOG.md
-!docs/项目计划.md
-!docs/项目记忆与交接.md
-!docs/M3验收记录.md
+!LICENSE
+!PRIVACY.md
 !resources/activity-bar.svg
+!resources/icon.png
 !dist/extension.cjs
 !dist/harness-worker.mjs
 !dist/harness-workspace-tools.mjs

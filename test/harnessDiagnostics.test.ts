@@ -52,7 +52,10 @@ test('诊断显示 CLI 补丁错误和启动配置，保留脱敏后的工作进
 
   const cliEntry = join(cwd, 'fixture-cli.mjs');
   const diagnostics = new HarnessDiagnostics();
-  const launch = { nodeExecutable: process.execPath, workerEntry, cwd, dshHome: cwd, cliEntry };
+  const launch = {
+    nodeExecutable: process.execPath, nodeVersion: process.version, workerEntry, cwd, dshHome: cwd,
+    cliEntry, cliVersion: '0.2.2-rc.5', cliNodeRange: '>=24.9.0',
+  };
   const result = await runHarnessWorker(launch, { modelId: 'deepseek-flash', prompt: 'fixture' }, {
     env: { SystemRoot: process.env.SystemRoot, DEEPSEEK_API_KEY: secret, DEEPSEEK_BASE_URL: baseURL, NODE_EXTRA_CA_CERTS: extraCerts },
     onAccepted: () => assert.fail('startup failed before prompt admission'),
@@ -68,7 +71,8 @@ test('诊断显示 CLI 补丁错误和启动配置，保留脱敏后的工作进
   assert.match(report, /Profile：sdk-minimal/);
   assert.ok(report.includes(`独立 Node.js：${process.version}`));
   assert.ok(report.includes(`会话 cwd：${cwd}`));
-  assert.ok(report.includes(`Harness CLI：${cliEntry}`));
+  assert.ok(report.includes(`Harness CLI：${cliEntry} (0.2.2-rc.5)`));
+  assert.ok(report.includes('CLI engines.node：>=24.9.0'));
   for (const privateValue of [
     secret, encodeURIComponent(secret), baseURL, extraCerts, 'fixture-environment-value', 'fixture-header-value',
     'fixture-json-value', 'fixture-query-value',

@@ -8,6 +8,7 @@ import { HarnessConversationRunner } from './extension/harness/HarnessConversati
 import { configureHarnessApiKey, removeSavedHarnessApiKey } from './extension/harness/harnessApiKeyPrompt.ts';
 import { readHarnessWorkerEnvironment } from './extension/harness/harnessCredentials.ts';
 import { HarnessDiagnostics } from './extension/harness/harnessDiagnostics.ts';
+import { configureHarnessRuntime, promptRuntimeOnboarding } from './extension/harness/harnessRuntimeGuide.ts';
 import { initialWorkspaceToolScope, readHarnessLaunch } from './extension/harness/readHarnessLaunch.ts';
 import { ChatViewProvider } from './extension/webview/ChatViewProvider.ts';
 import { approveWorkspaceTargets, SNAPSHOT_SCHEME, TurnReviewActions } from './extension/webview/turnReviewActions.ts';
@@ -93,6 +94,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       diagnosticOutput.replace(report);
       diagnosticOutput.show(true);
     }),
+    vscode.commands.registerCommand('dshCode.setupRuntime', async () => {
+      if (!readLaunch) {
+        void vscode.window.showInformationMessage('当前为本地演示模式（dshCode.runtime = demo），无需配置运行环境。');
+        return;
+      }
+      await configureHarnessRuntime(readLaunch, context.extensionUri);
+    }),
     vscode.commands.registerCommand('dshCode.attachSelection', () => attach('selection')),
     vscode.commands.registerCommand('dshCode.attachActiveFile', () => attach('activeFile')),
     vscode.commands.registerCommand('dshCode.attachExplorerFile', (uri?: vscode.Uri) => attach('explorerFile', uri)),
@@ -102,6 +110,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (affectsWorkspaceToolSettings((section) => event.affectsConfiguration(section))) updateToolScope();
     }),
   );
+  if (readLaunch) void promptRuntimeOnboarding(readLaunch, context.extensionUri);
 }
 
 /** 扩展退出时先回收 SDK，再将待保存的聊天记录写入磁盘。 */

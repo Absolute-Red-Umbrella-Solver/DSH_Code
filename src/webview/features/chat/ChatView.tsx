@@ -4,6 +4,7 @@ import type { ChatMessage, WorkspaceToolScope } from "../../../shared/protocol/c
 import { postToHost } from "../../platform/vscode.ts";
 import { ChatActivityTimeline } from "./ChatActivityTimeline.tsx";
 import { ChatAttachmentList } from "./ChatAttachmentList.tsx";
+import { ChatBrandMark } from "./ChatBrandMark.tsx";
 import { ChatComposer } from "./ChatComposer.tsx";
 import { ChatImageReferences } from "./ChatImages.tsx";
 import { ChatToolApproval, ChatToolApprovalResult } from "./ChatToolApproval.tsx";
@@ -116,7 +117,7 @@ export function ChatView() {
       >
         {chat.messages.length === 0 ? (
           <div className="chat__empty">
-            <div aria-hidden="true" className="chat__brand-mark"><Terminal size={30} strokeWidth={1.7} /></div>
+            <ChatBrandMark />
             <h1>DSH Code</h1>
             {chat.runtime && (
               <EditorContextActions

@@ -37,6 +37,7 @@ test('工作进程停止期间保留 IPC 入队回执，并反馈未确认的 CL
     const receipts: string[] = [];
     const running = runHarnessWorker({
       nodeExecutable: process.execPath,
+      nodeVersion: process.version, cliVersion: '0.2.2-rc.5',
       cwd,
       dshHome: cwd,
       workerEntry,
@@ -101,6 +102,7 @@ process.once('message', ({ prompt }) => {
     const results: ToolApprovalResolution[] = [];
     const result = await runHarnessWorker({
       nodeExecutable: process.execPath, cwd, dshHome: cwd, workerEntry,
+      nodeVersion: process.version, cliVersion: '0.2.2-rc.5',
       cliEntry: join(cwd, 'unused-cli.mjs'), workspacePlugin: join(cwd, 'unused-plugin.mjs'), workspaceCommand: true,
     }, { modelId: 'deepseek-flash', prompt }, {
       env: { SystemRoot: process.env.SystemRoot, DEEPSEEK_API_KEY: 'fixture' },

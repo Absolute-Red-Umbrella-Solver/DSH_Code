@@ -2,8 +2,10 @@ import { access, mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, isAbsolute, join, parse, resolve } from 'node:path';
-import manifest from '../../../package.json' with { type: 'json' };
+import semver from 'semver';
 import type { WorkspaceToolScope } from '../../shared/protocol/chat.ts';
+import { checkNodeCompatibility } from './harnessRuntimeProbe.ts';
+import { readNodeVersion } from './readNodeVersion.ts';
 import { isLocalWorkspacePath } from './workspace/workspaceFiles.ts';
 
 type LaunchWorkspace = {
@@ -24,7 +26,10 @@ type LaunchOptions = {
 
 export type HarnessLaunch = {
   readonly nodeExecutable: string;
+  readonly nodeVersion: string;
   readonly cliEntry: string;
+  readonly cliVersion: string;
+  readonly cliNodeRange?: string;
   readonly workerEntry: string;
   readonly cwd: string;
   readonly dshHome: string;
@@ -39,9 +44,12 @@ export type HarnessLaunch = {
 
 const sdkPackage = '@deepseek-ai/dsh-sdk-client';
 const cliPackage = '@deepseek-ai/dsh';
-const sdkVersion = manifest.dependencies[sdkPackage];
+/** 最低支持的上游 CLI 版本；更高版本前向兼容接受，不再要求与固定 SDK 版本完全相等。 */
+export const MIN_HARNESS_CLI_VERSION = '0.2.2-rc.5';
+/** 与 npm 安装命令一致的安装说明片段，供错误提示与运行环境引导共用。 */
+export const HARNESS_CLI_INSTALL_COMMAND = `npm install -g ${cliPackage}@${MIN_HARNESS_CLI_VERSION}`;
 
-/** 版本不匹配时保留明确的原因，调用方可回落到本地演示。 */
+/** 开发环境可尝试 SDK 依赖中的 CLI；没有匹配版本时向用户报告原因。 */
 export class HarnessCliMismatchError extends Error {}
 
 export function initialWorkspaceToolScope(workspace?: LaunchWorkspace): WorkspaceToolScope {
@@ -61,7 +69,7 @@ export function initialWorkspaceToolScope(workspace?: LaunchWorkspace): Workspac
 }
 
 /**
- * 定位 SDK 工作进程和与已打包 SDK 匹配的 CLI。配置仅来自用户设置或启动环境。
+ * 定位 SDK 工作进程和满足最低版本要求的 CLI。配置仅来自用户设置或启动环境。
  * @param options 扩展安装路径、VS Code 私有存储路径与可选的本机可执行文件配置。
  * @returns 校验后的绝对路径。不使用 Web 地址、全局 dsh 命令或工作区配置。
  */
@@ -79,6 +87,8 @@ export async function readHarnessLaunch(options: LaunchOptions): Promise<Harness
     findNode(configured(options.nodeExecutable, env.DSH_CODE_NODE_EXECUTABLE), env),
     selectCli(explicitCli, extensionPath),
   ]);
+  const nodeVersion = await readNodeVersion(nodeExecutable);
+  const cliNodeRange = checkNodeCompatibility(nodeVersion, cli.version, cli.nodeRange);
   const isolatedCwd = join(storagePath, 'harness-workspace');
   const dshHome = join(storagePath, 'harness-home');
   try {
@@ -87,7 +97,10 @@ export async function readHarnessLaunch(options: LaunchOptions): Promise<Harness
   } catch {
     throw new Error('无法创建 Harness SDK 专用目录，请检查 VS Code 数据目录的权限。');
   }
-  const base = { nodeExecutable, cliEntry: cli.entry, workerEntry, cwd: isolatedCwd, dshHome };
+  const base = {
+    nodeExecutable, nodeVersion, cliEntry: cli.entry, cliVersion: cli.version, cliNodeRange,
+    workerEntry, cwd: isolatedCwd, dshHome,
+  };
   const scope = initialWorkspaceToolScope(options.workspace);
   if (cli.mismatch) {
     return isolateHarnessLaunch(base, `${cli.mismatch} 已使用匹配 CLI，当前轮次关闭文件工具。`);
@@ -162,27 +175,29 @@ async function findNode(explicit: string | undefined, env: NodeJS.ProcessEnv): P
       // 绝对路径不存在或不可访问时继续检查下一项。
     }
   }
-  throw new Error('未找到可执行的 Node.js，请检查 PATH 或设置 dshCode.harness.nodeExecutable 的绝对路径。');
+  throw new Error('未找到可执行的 Node.js（需要 24.9 或以上版本）。请安装后检查 PATH，或在用户设置中填写 dshCode.harness.nodeExecutable 的绝对路径。');
 }
 
+type SelectedCli = { entry: string; version: string; nodeRange?: unknown; mismatch?: string };
+
 /** VSIX 不带 CLI；开发时根据 SDK 自己的包依赖定位，兼容 pnpm 的嵌套目录。 */
-async function selectCli(explicit: string | undefined, extensionPath: string): Promise<{ entry: string; mismatch?: string }> {
+async function selectCli(explicit: string | undefined, extensionPath: string): Promise<SelectedCli> {
   try {
-    return { entry: await findCli(explicit, extensionPath) };
+    return await findCli(explicit, extensionPath);
   } catch (error) {
     if (!(error instanceof HarnessCliMismatchError) || !explicit) throw error;
     try {
-      return { entry: await findCli(undefined, extensionPath), mismatch: error.message };
+      return { ...await findCli(undefined, extensionPath), mismatch: error.message };
     } catch {
       throw error;
     }
   }
 }
 
-async function findCli(explicit: string | undefined, extensionPath: string): Promise<string> {
+async function findCli(explicit: string | undefined, extensionPath: string): Promise<SelectedCli> {
   const candidate = explicit ?? resolveInstalledCli(extensionPath);
   if (!candidate || !isFullyQualified(candidate)) {
-    throw new Error(`未找到匹配的 Harness CLI ${sdkVersion}。请安装项目依赖，或设置 dshCode.harness.cliEntry 的绝对路径。`);
+    throw new Error(`未找到可用的 Harness CLI（最低要求 ${cliPackage}@${MIN_HARNESS_CLI_VERSION}）。请先执行 ${HARNESS_CLI_INSTALL_COMMAND}，再把 lib/bin.js 的绝对路径填入 dshCode.harness.cliEntry。`);
   }
 
   let observedVersion: string | undefined;
@@ -191,16 +206,20 @@ async function findCli(explicit: string | undefined, extensionPath: string): Pro
     const root = dirname(dirname(entry));
     const info: unknown = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
     if (info && typeof info === 'object' && 'version' in info && typeof info.version === 'string'
-      && /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(info.version) && info.version.length <= 40) {
+      && info.version.length <= 40 && /^\d/.test(info.version) && !/\s/.test(info.version) && semver.valid(info.version)) {
       observedVersion = info.version;
     }
-    if (matchesCli(info) && await isFile(entry)
-      && await realpath(resolve(root, info.bin.dsh)) === entry) return entry;
+    if (observedVersion && semver.gte(observedVersion, MIN_HARNESS_CLI_VERSION)
+      && matchesCli(info) && await isFile(entry) && await realpath(resolve(root, info.bin.dsh)) === entry) {
+      const engines = 'engines' in info ? info.engines : undefined;
+      const nodeRange = engines && typeof engines === 'object' && 'node' in engines ? engines.node : undefined;
+      return { entry, version: observedVersion, nodeRange };
+    }
   } catch {
-    // 路径无效、版本不匹配及不可读均使用不暴露本机目录的提示。
+    // 路径无效、版本不满足及不可读均使用不暴露本机目录的提示。
   }
   const version = observedVersion ? `（检测到 ${observedVersion}）` : '';
-  throw new HarnessCliMismatchError(`Harness CLI 路径或版本不匹配${version}，请指向 ${cliPackage}@${sdkVersion} 的 lib/bin.js。`);
+  throw new HarnessCliMismatchError(`Harness CLI 路径或版本不匹配${version}，最低要求 ${cliPackage}@${MIN_HARNESS_CLI_VERSION}，请检查 dshCode.harness.cliEntry 是否指向该包的 lib/bin.js。`);
 }
 
 function resolveInstalledCli(extensionPath: string): string | undefined {
@@ -216,7 +235,6 @@ function resolveInstalledCli(extensionPath: string): string | undefined {
 function matchesCli(value: unknown): value is { bin: { dsh: 'lib/bin.js' } } {
   return Boolean(value && typeof value === 'object'
     && 'name' in value && value.name === cliPackage
-    && 'version' in value && value.version === sdkVersion
     && 'bin' in value && value.bin && typeof value.bin === 'object'
     && 'dsh' in value.bin && value.bin.dsh === 'lib/bin.js');
 }

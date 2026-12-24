@@ -21,10 +21,11 @@ async function createLaunchFixture(t: TestContext) {
   await mkdir(dirname(workerEntry), { recursive: true });
   await mkdir(dirname(cliEntry), { recursive: true });
   await Promise.all([writeFile(workerEntry, ''), writeFile(cliEntry, '')]);
-  const writeCliVersion = (version: string) => writeFile(cliManifest, JSON.stringify({
+  const writeCliVersion = (version: string, nodeRange?: unknown) => writeFile(cliManifest, JSON.stringify({
     name: '@deepseek-ai/dsh',
     version,
     bin: { dsh: 'lib/bin.js' },
+    ...(nodeRange !== undefined && { engines: { node: nodeRange } }),
   }));
   await writeCliVersion(sdkVersion);
   t.after(async () => {
@@ -51,7 +52,10 @@ test('从启动环境读取 SDK 路径，使用专用目录且不执行 CLI', as
 
   assert.deepEqual(result, {
     nodeExecutable: await realpath(process.execPath),
+    nodeVersion: process.version,
     cliEntry: await realpath(cliEntry),
+    cliVersion: sdkVersion,
+    cliNodeRange: undefined,
     workerEntry,
     cwd: join(storagePath, 'harness-workspace'),
     dshHome: join(storagePath, 'harness-home'),
@@ -72,6 +76,38 @@ test('拒绝错误的 CLI 版本及相对路径，不回退到其他安装', asy
     await assert.rejects(readHarnessLaunch({ ...options, cliEntry: '\\lib\\bin.js' }), /CLI.*绝对路径/);
   }
   assert.equal((await readHarnessLaunch({ ...options, cliEntry })).cliEntry, await realpath(cliEntry));
-  await writeCliVersion('0.0.0');
-  await assert.rejects(readHarnessLaunch({ ...options, cliEntry }), /CLI 路径或版本不匹配/);
+  await writeCliVersion('0.2.2-rc.4');
+  await assert.rejects(readHarnessLaunch({ ...options, cliEntry }), /CLI 路径或版本不匹配（检测到 0\.2\.2-rc\.4）/);
+});
+
+test('拒绝不兼容或无效的 CLI Node 引擎范围', async (t) => {
+  const { extensionPath, storagePath, cliEntry, writeCliVersion } = await createLaunchFixture(t);
+  const options = {
+    extensionPath,
+    storagePath,
+    nodeExecutable: process.execPath,
+    env: { DSH_CODE_CLI_ENTRY: cliEntry },
+  };
+  await writeCliVersion(sdkVersion, '>=999.0.0');
+  await assert.rejects(readHarnessLaunch(options), /engines\.node/);
+  await writeCliVersion(sdkVersion, 42);
+  await assert.rejects(readHarnessLaunch(options), /engines\.node 无效/);
+});
+
+test('接受最低版本及更高的 CLI 版本，拒绝更低或无法识别的版本', async (t) => {
+  const { extensionPath, storagePath, cliEntry, writeCliVersion } = await createLaunchFixture(t);
+  const options = {
+    extensionPath,
+    storagePath,
+    nodeExecutable: process.execPath,
+    env: { DSH_CODE_CLI_ENTRY: cliEntry },
+  };
+  for (const version of ['0.2.2-rc.5', '0.2.2-rc.5+build.7', '0.2.2-rc.6', '0.2.2-rc.10', '0.2.2', '0.2.3-rc.1', '0.3.0', '1.0.0']) {
+    await writeCliVersion(version);
+    assert.equal((await readHarnessLaunch(options)).cliEntry, await realpath(cliEntry), `应接受 ${version}`);
+  }
+  for (const version of ['0.2.2-rc.4', '0.2.2-0', '0.2.2-alpha.1', '0.2.1', '0.1.99', '0.2', '0.3.0-01', 'not-a-version']) {
+    await writeCliVersion(version);
+    await assert.rejects(readHarnessLaunch(options), /CLI 路径或版本不匹配/, `应拒绝 ${version}`);
+  }
 });

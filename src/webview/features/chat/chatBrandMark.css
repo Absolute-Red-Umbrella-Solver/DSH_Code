@@ -1,0 +1,148 @@
+.chat__brand-mark {
+  --jump-cycle: 7s 3s infinite;
+  --light-cycle: 2.8s ease-out infinite;
+  position: relative;
+  width: min(100%, 226px);
+  aspect-ratio: 337 / 173;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+}
+
+/* 光晕跟随品牌区域，按钮和标题始终在其上方。 */
+body.vscode-dark .chat__brand-mark::before {
+  position: absolute;
+  z-index: -1;
+  inset: 9% 8% -18%;
+  border-radius: 50%;
+  background: #09245d;
+  filter: blur(36px);
+  content: "";
+}
+
+.chat__brand-mark svg {
+  display: block;
+  width: 100%;
+  overflow: visible;
+}
+
+.chat-brand__stars {
+  fill: #86c6ff;
+  filter: drop-shadow(0 0 5px #4c9aff);
+}
+
+.chat-brand__orbit {
+  fill: none;
+  stroke-width: 2.3;
+  filter: drop-shadow(0 0 4px #007aff) drop-shadow(0 0 7px #0055ff);
+}
+
+.chat-brand__light {
+  fill: #008aff;
+  filter: blur(9px);
+  opacity: .65;
+  transform-origin: 167px 147px;
+}
+
+.chat__brand-mark:active .chat-brand__light {
+  fill: #66ebff;
+}
+
+.chat-brand__wave, .chat-brand__mist, .chat-brand__splash {
+  fill: none;
+  stroke: #60d7ff;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 3px #0088ff);
+  opacity: 0;
+  transform-origin: 167px 147px;
+}
+
+.chat-brand__mist, .chat-brand__splash {
+  stroke-width: 2;
+}
+
+.chat-brand__splash ellipse {
+  fill: #169dff;
+  filter: blur(4px);
+}
+
+.chat-brand__jump, .chat-brand__float {
+  transform-origin: 168px 103px;
+}
+
+.chat-brand__jump {
+  filter: drop-shadow(0 0 13px #196effa6);
+}
+
+/* 起跳和水花共用节拍；外层渐隐模拟水线，内层保留待机时的轻浮动。 */
+@media (prefers-reduced-motion: no-preference) {
+  body:not(.vscode-reduce-motion) .chat-brand__jump {
+    animation: whale-jump var(--jump-cycle);
+  }
+
+  body:not(.vscode-reduce-motion) .chat-brand__splash {
+    animation: whale-splash var(--jump-cycle);
+  }
+
+  body:not(.vscode-reduce-motion) .chat-brand__float {
+    animation: whale-float 3.5s ease-in-out infinite;
+  }
+
+  body:not(.vscode-reduce-motion) .chat-brand__light {
+    animation: whale-light var(--light-cycle);
+  }
+
+  body:not(.vscode-reduce-motion) .chat-brand__wave {
+    animation: whale-wave var(--light-cycle);
+  }
+
+  body:not(.vscode-reduce-motion) .chat-brand__mist {
+    animation: whale-mist var(--light-cycle);
+  }
+
+  body:not(.vscode-reduce-motion) .chat-brand__stars {
+    animation: whale-twinkle 2.4s ease-in-out infinite alternate;
+  }
+}
+
+@keyframes whale-float {
+  50% { transform: translateY(-6px) rotate(3deg); }
+}
+
+@keyframes whale-jump {
+  0%, 36%, 100% { transform: none; }
+  6% { transform: translate(10px, 70px) rotate(-18deg); animation-timing-function: ease-out; }
+  14% { transform: translate(14px, -53px) rotate(16deg); }
+  17% { transform: translate(8px, -55px) rotate(-3deg); animation-timing-function: ease-in; }
+  25% { transform: translate(-12px, 54px) rotate(-22deg); }
+  31% { transform: translate(-2px, -5px) rotate(3deg); }
+}
+
+@keyframes whale-splash {
+  0%, 4%, 22%, 100% { transform: scale(.42, .12); opacity: 0; }
+  8%, 25% { transform: scale(.98, 1); opacity: .95; }
+  14%, 31% { transform: scale(1.35, 1.4); opacity: 0; }
+}
+
+@keyframes whale-light {
+  0%, 100% { transform: scale(.75, .8); opacity: .4; }
+  38% { transform: scale(1.35, 1.25); opacity: .84; }
+  78% { transform: scale(1.55, .85); opacity: .28; }
+}
+
+@keyframes whale-wave {
+  from { transform: scale(.36, .25); opacity: 0; }
+  24% { opacity: .65; }
+  to { transform: scale(1.58, 1.8); opacity: 0; }
+}
+
+@keyframes whale-mist {
+  from { transform: scale(.6, .35); opacity: 0; }
+  32% { opacity: .95; }
+  to { transform: translateY(-26px) scale(1.36, 1.4); opacity: 0; }
+}
+
+@keyframes whale-twinkle {
+  to { opacity: .55; }
+}

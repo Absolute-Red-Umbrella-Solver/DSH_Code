@@ -1,8 +1,9 @@
 .editor-context-actions {
   display: grid;
-  width: min(100%, 370px);
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 108px), 1fr));
-  gap: 5px;
+  width: min(100%, 348px);
+  grid-template-columns: 1fr 1.16fr 1fr;
+  gap: 8px;
+  margin-top: 13px;
 }
 
 .chat .editor-context-actions__button {
@@ -10,14 +11,15 @@
   align-items: center;
   justify-content: center;
   min-width: 0;
-  min-height: 29px;
+  min-height: 34px;
   gap: 5px;
   padding: 3px 5px;
-  border: 1px solid var(--dsh-border);
-  border-radius: 5px;
+  border: 1px solid var(--dsh-action-border, var(--dsh-border));
+  border-radius: 6px;
   background: transparent;
   color: var(--dsh-fg);
-  font-size: 12px;
+  font-size: 13px;
+  font-weight: 500;
   overflow-wrap: anywhere;
 }
 
@@ -25,6 +27,27 @@
   flex: 0 0 auto;
 }
 
-.editor-context-actions__button:enabled:hover {
+.chat .editor-context-actions__button:enabled:hover {
   background: var(--dsh-hover);
+  border-color: var(--dsh-accent);
+}
+
+@media (max-width: 350px), (max-height: 390px) {
+  .editor-context-actions {
+    gap: 5px;
+    margin-top: 8px;
+  }
+
+  .chat .editor-context-actions__button {
+    min-height: 30px;
+    padding-inline: 3px;
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 310px) {
+  .editor-context-actions {
+    width: min(100%, 178px);
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
